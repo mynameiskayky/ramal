@@ -24,7 +24,7 @@ export class Relay {
   readonly #timing: RelayTiming;
   readonly #waiting = new Map<string, Waiting>();
   readonly #openPolls = new Map<string, number>();
-  readonly #lastSeen = new Map<string, number>();
+  readonly #lastSeen = new Map<string, { at: number; hungUp: boolean }>();
 
   constructor(bell: Bell, timing: RelayTiming) {
     this.#bell = bell;
@@ -32,13 +32,14 @@ export class Relay {
   }
 
   /** Runs one poll and keeps the connector marked as connected while it lasts. */
-  async connected<T>(connector: string, poll: () => Promise<T>): Promise<T> {
+  async connected<T>(connector: string, signal: AbortSignal, poll: () => Promise<T>): Promise<T> {
     this.#openPolls.set(connector, (this.#openPolls.get(connector) ?? 0) + 1);
     try {
       return await poll();
     } finally {
       this.#openPolls.set(connector, this.#openPolls.get(connector)! - 1);
-      this.#lastSeen.set(connector, performance.now());
+      // A poll cut from the other side means the connector stopped, so nobody has to wait for it.
+      this.#lastSeen.set(connector, { at: performance.now(), hungUp: signal.aborted });
     }
   }
 
@@ -93,12 +94,14 @@ export class Relay {
   #requireOnline(connector: string, agent: string): void {
     if (this.#openPolls.get(connector)) return;
     const seen = this.#lastSeen.get(connector);
-    const ago = seen === undefined ? undefined : performance.now() - seen;
-    if (ago !== undefined && ago < this.#timing.onlineMs) return;
-    const when =
-      ago === undefined
-        ? 'has not connected since this hub started'
-        : `was last connected ${Math.max(1, Math.round(ago / 60_000))} min ago`;
+    const ago = seen ? performance.now() - seen.at : Infinity;
+    if (!seen?.hungUp && ago < this.#timing.onlineMs) return;
+    const minutes = Math.floor(ago / 60_000);
+    const when = !seen
+      ? 'has not connected since this hub started'
+      : minutes < 1
+        ? 'disconnected less than a minute ago'
+        : `was last connected ${minutes} min ago`;
     throw new HubError(
       'agent_offline',
       `the computer of "${agent}" ${when}, so its sessions cannot be read now. Tell your user. A task sent with ramal_send_task waits until it is back.`,

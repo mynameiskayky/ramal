@@ -79,7 +79,7 @@ export function createConnectorApi(services: ApiServices) {
           const found = { requests: relay.take(connector), tasks: tasks.forConnector(connector, busy).map(toJob) };
           return found.requests.length + found.tasks.length > 0 ? found : undefined;
         };
-        const found = await relay.connected(connector, () => bell.until(look, pollMs, signal));
+        const found = await relay.connected(connector, signal, () => bell.until(look, pollMs, signal));
         return found ?? { requests: [], tasks: [] };
       }),
     ],

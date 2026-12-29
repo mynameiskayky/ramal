@@ -125,7 +125,21 @@ test('a connector that is away gives agent_offline at once', async () => {
   await hub.close();
   start({ onlineMs: 0 });
   await poll();
-  await assert.rejects(hub.sessions.list('claude-code', 'dev', LIST), /agent_offline: .*last connected 1 min ago/);
+  await assert.rejects(hub.sessions.list('claude-code', 'dev', LIST), /agent_offline: .*less than a minute ago/);
+});
+
+test('a connector that hangs up counts as away at once', async () => {
+  await hub.close();
+  start({ pollMs: 5_000 });
+  const line = new AbortController();
+  const open = call('/connector/poll', { contract: 1, busy: [] }, tokens.laptop, { signal: line.signal });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  line.abort();
+  await open;
+  await assert.rejects(hub.sessions.list('claude-code', 'dev', LIST), /agent_offline: .*less than a minute ago/);
+  void poll();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await assert.rejects(hub.sessions.list('claude-code', 'dev', LIST), /did not answer in time/, 'back online');
 });
 
 test('a connector that never answers gives agent_offline after the wait', async () => {
