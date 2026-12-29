@@ -41,16 +41,14 @@ beforeEach(async () => {
   agents.allow('dev', 'reviewer');
   agents.allow('reviewer', 'dev');
   agents.allow('dev', 'broken');
+  const sources = new Map<string, SessionSource>([
+    ['reviewer', new FixtureSource(reviewerSessions as FixtureSession[])],
+    ['broken', broken],
+  ]);
   const services = {
     agents,
     tasks: new Tasks(sql, agents),
-    sessions: new Sessions(
-      agents,
-      new Map<string, SessionSource>([
-        ['reviewer', new FixtureSource(reviewerSessions as FixtureSession[])],
-        ['broken', broken],
-      ]),
-    ),
+    sessions: new Sessions(agents, (agent) => sources.get(agent)),
   };
   const connect = async (id: string) => {
     const server = new McpServer({ name: 'ramal', version: '0.0.0' });

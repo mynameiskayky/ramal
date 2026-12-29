@@ -10,33 +10,57 @@ import {
   requireBearerAuth,
 } from '@modelcontextprotocol/server';
 import { Agents } from './agents.ts';
+import { Bell } from './bell.ts';
+import { createConnectorApi } from './connector-api.ts';
+import { Connectors } from './connectors.ts';
 import type { Sql } from './db.ts';
+import { Relay, type RelayTiming } from './relay.ts';
 import { Sessions, type SessionSource } from './sessions.ts';
 import { Tasks } from './tasks.ts';
 import { registerTools, type HubServices } from './tools.ts';
 import manifest from '../package.json' with { type: 'json' };
 
 export interface Hub extends HubServices {
+  connectors: Connectors;
   fetch(request: Request): Promise<Response>;
   close(): Promise<void>;
 }
 
 export interface HubOptions {
   sql: Sql;
-  sources: ReadonlyMap<string, SessionSource>;
+  /** Sessions held by the hub itself, for the demo. Every other agent is reached through its connector. */
+  sources?: ReadonlyMap<string, SessionSource>;
   now?: () => number;
+  timing?: Partial<Timing>;
 }
+
+interface Timing extends RelayTiming {
+  /** How long a call from a connector stays open when there is nothing for it. */
+  pollMs: number;
+}
+
+const TIMING: Timing = { pollMs: 25_000, answerMs: 10_000, onlineMs: 30_000 };
 
 const SCOPE = 'mcp';
 const HOUR_SECONDS = 60 * 60;
 
-export function createHub({ sql, sources, now = Date.now }: HubOptions): Hub {
+export function createHub({ sql, sources, now = Date.now, timing }: HubOptions): Hub {
+  const { pollMs, ...relayTiming } = { ...TIMING, ...timing };
+  const bell = new Bell();
   const agents = new Agents(sql);
+  const connectors = new Connectors(sql);
+  const relay = new Relay(bell, relayTiming);
+  const sourceOf = (agent: string) => {
+    const connector = agents.connectorOf(agent);
+    return sources?.get(agent) ?? (connector === null ? undefined : relay.source(connector, agent));
+  };
   const services: HubServices = {
     agents,
-    tasks: new Tasks(sql, agents, now),
-    sessions: new Sessions(agents, sources),
+    tasks: new Tasks(sql, agents, now, () => bell.ring()),
+    sessions: new Sessions(agents, sourceOf),
   };
+
+  const connectorApi = createConnectorApi({ agents, connectors, tasks: services.tasks, relay, bell, pollMs });
 
   const authenticate = requireBearerAuth({
     requiredScopes: [SCOPE],
@@ -61,16 +85,22 @@ export function createHub({ sql, sources, now = Date.now }: HubOptions): Hub {
 
   return {
     ...services,
+    connectors,
     async fetch(request) {
       const refused =
         hostHeaderValidationResponse(request, localhostAllowedHostnames()) ??
         originValidationResponse(request, localhostAllowedOrigins());
       if (refused) return refused;
+      const answer = await connectorApi(request);
+      if (answer) return answer;
       if (new URL(request.url).pathname !== '/mcp') return new Response('Not found', { status: 404 });
       const authInfo = await authenticate(request);
       if (authInfo instanceof Response) return authInfo;
       return mcp.fetch(request, { authInfo });
     },
-    close: () => mcp.close(),
+    async close() {
+      bell.close();
+      await mcp.close();
+    },
   };
 }

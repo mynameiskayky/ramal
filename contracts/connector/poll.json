@@ -1,0 +1,51 @@
+{
+  "request": {
+    "contract": 1,
+    "busy": [
+      "0b6f3c1e-8a55-4c0e-9f0b-2f6a51f1a001"
+    ]
+  },
+  "response": {
+    "requests": [
+      {
+        "request_id": "5d0f7f0a-3a53-4b8e-9d3a-6b1f0c9d2e10",
+        "kind": "list_sessions",
+        "agent_id": "dev",
+        "from": "claude-code",
+        "input": {
+          "query": "login",
+          "after": "2026-12-01",
+          "limit": 20
+        }
+      },
+      {
+        "request_id": "5d0f7f0a-3a53-4b8e-9d3a-6b1f0c9d2e11",
+        "kind": "read_session",
+        "agent_id": "dev",
+        "from": "claude-code",
+        "input": {
+          "session_id": "20261229_101500_ab12cd",
+          "limit": 20
+        }
+      }
+    ],
+    "tasks": [
+      {
+        "task_id": "0b6f3c1e-8a55-4c0e-9f0b-2f6a51f1a002",
+        "agent_id": "dev",
+        "from": "claude-code",
+        "text": "Fix the login loop (ACME-482).",
+        "status": "pending",
+        "accepted_at": null
+      },
+      {
+        "task_id": "0b6f3c1e-8a55-4c0e-9f0b-2f6a51f1a003",
+        "agent_id": "dev",
+        "from": "claude-code",
+        "text": "Run the tests.",
+        "status": "in_progress",
+        "accepted_at": "2026-12-29T10:50:00.000Z"
+      }
+    ]
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "request": {
+    "contract": 1,
+    "busy": []
+  },
+  "response": {
+    "requests": [],
+    "tasks": []
+  }
+}

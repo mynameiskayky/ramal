@@ -1,0 +1,12 @@
+{
+  "request": {
+    "contract": 1
+  },
+  "response": {
+    "contract": 1,
+    "connector_id": "laptop",
+    "agents": [
+      "dev"
+    ]
+  }
+}

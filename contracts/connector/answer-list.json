@@ -1,0 +1,21 @@
+{
+  "request": {
+    "contract": 1,
+    "request_id": "5d0f7f0a-3a53-4b8e-9d3a-6b1f0c9d2e10",
+    "ok": {
+      "sessions": [
+        {
+          "id": "20261229_101500_ab12cd",
+          "title": "Login loop on Acme Notes",
+          "started_at": "2026-12-29T10:15:00.000Z",
+          "last_active_at": "2026-12-29T10:42:00.000Z",
+          "message_count": 3
+        }
+      ],
+      "next_cursor": null
+    }
+  },
+  "response": {
+    "accepted": true
+  }
+}

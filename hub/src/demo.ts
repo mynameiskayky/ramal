@@ -1,15 +1,10 @@
-import { once } from 'node:events';
-import { createServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
-import { toNodeHandler } from '@modelcontextprotocol/node';
 import { openSqlite } from './db.ts';
+import { listen, onPort } from './listen.ts';
 import { createHub, type Hub } from './server.ts';
 import { FixtureSource, type FixtureSession } from './sessions.ts';
 import devSessions from '../../contracts/sessions/dev.json' with { type: 'json' };
 import reviewerSessions from '../../contracts/sessions/reviewer.json' with { type: 'json' };
-
-const DEFAULT_PORT = 8787;
 
 export interface DemoHub {
   hub: Hub;
@@ -36,19 +31,8 @@ export async function startDemoHub(port: number): Promise<DemoHub> {
   hub.agents.allow('dev', 'reviewer');
   hub.agents.allow('reviewer', 'dev');
 
-  const server = createServer(toNodeHandler({ fetch: hub.fetch }));
-  server.listen(port, '127.0.0.1');
-  await once(server, 'listening');
-  return {
-    hub,
-    tokens,
-    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`,
-    async close() {
-      await hub.close();
-      server.close();
-      server.closeAllConnections();
-    },
-  };
+  const { url, close } = await listen(hub, port);
+  return { hub, tokens, url: `${url}/mcp`, close };
 }
 
 /** Connects a real MCP client over HTTP and returns a function that calls one tool. */
@@ -124,27 +108,9 @@ Try it as dev:
 `;
 }
 
-export function busyPortMessage(port: number): string {
-  const other = port < 65_535 ? port + 1 : port - 1;
-  return `Port ${port} is in use. Run with another one: PORT=${other} npm run demo`;
-}
-
 async function main(): Promise<void> {
-  const port = Number(process.env.PORT || DEFAULT_PORT);
-  if (!Number.isInteger(port) || port < 0 || port > 65_535) {
-    console.error('PORT must be a number from 0 to 65535. Example: PORT=8788 npm run demo');
-    process.exitCode = 1;
-    return;
-  }
-  let demo: DemoHub;
-  try {
-    demo = await startDemoHub(port);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw error;
-    console.error(busyPortMessage(port));
-    process.exitCode = 1;
-    return;
-  }
+  const demo = await onPort('run demo', startDemoHub);
+  if (!demo) return;
   await playExchange(demo, (line) => console.log(line));
   if (process.argv.includes('--once')) {
     await demo.close();

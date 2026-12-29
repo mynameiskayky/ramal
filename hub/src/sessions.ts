@@ -43,8 +43,8 @@ export interface SessionPage {
 
 /** Where one agent's sessions come from. The source decides what is shared; the hub keeps no copy. */
 export interface SessionSource {
-  list(input: ListInput): Promise<SessionList>;
-  read(input: ReadInput): Promise<SessionPage>;
+  list(input: ListInput, viewer: string): Promise<SessionList>;
+  read(input: ReadInput, viewer: string): Promise<SessionPage>;
 }
 
 export interface FixtureSession extends Omit<SessionSummary, 'message_count'> {
@@ -52,29 +52,29 @@ export interface FixtureSession extends Omit<SessionSummary, 'message_count'> {
   messages: SessionMessage[];
 }
 
-const MAX_PAGE_CHARS = 40_000;
+export const MAX_PAGE_CHARS = 40_000;
 
 /** Permission check in front of every source. */
 export class Sessions {
   readonly #agents: Agents;
-  readonly #sources: ReadonlyMap<string, SessionSource>;
+  readonly #sourceOf: (agent: string) => SessionSource | undefined;
 
-  constructor(agents: Agents, sources: ReadonlyMap<string, SessionSource>) {
+  constructor(agents: Agents, sourceOf: (agent: string) => SessionSource | undefined) {
     this.#agents = agents;
-    this.#sources = sources;
+    this.#sourceOf = sourceOf;
   }
 
   async list(viewer: string, agent: string, input: ListInput): Promise<SessionList> {
-    return this.#source(viewer, agent).list(input);
+    return this.#source(viewer, agent).list(input, viewer);
   }
 
   async read(viewer: string, agent: string, input: ReadInput): Promise<SessionPage> {
-    return this.#source(viewer, agent).read(input);
+    return this.#source(viewer, agent).read(input, viewer);
   }
 
   #source(viewer: string, agent: string): SessionSource {
     const { capabilities } = this.#agents.requireVisible(viewer, agent);
-    const source = this.#sources.get(agent);
+    const source = this.#sourceOf(agent);
     if (!source || !capabilities.includes('share_sessions')) {
       throw new HubError(
         'not_supported',

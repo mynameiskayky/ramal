@@ -1,0 +1,10 @@
+{
+  "request": {
+    "contract": 1,
+    "request_id": "5d0f7f0a-3a53-4b8e-9d3a-6b1f0c9d2e10",
+    "error": "session_not_found"
+  },
+  "response": {
+    "accepted": false
+  }
+}

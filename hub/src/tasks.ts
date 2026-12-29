@@ -18,6 +18,7 @@ export interface Task {
   hop: number;
   created_at: number;
   updated_at: number;
+  accepted_at: number | null;
 }
 
 export interface SendInput {
@@ -55,6 +56,7 @@ function toTask(row: Row): Task {
     hop: Number(row.hop),
     created_at: Number(row.created_at),
     updated_at: Number(row.updated_at),
+    accepted_at: row.accepted_at as number | null,
   };
 }
 
@@ -63,11 +65,14 @@ export class Tasks {
   readonly #sql: Sql;
   readonly #agents: Agents;
   readonly #now: () => number;
+  readonly #changed: () => void;
 
-  constructor(sql: Sql, agents: Agents, now: () => number = Date.now) {
+  /** `changed` runs after every new task or new status, so whoever is waiting can look again. */
+  constructor(sql: Sql, agents: Agents, now: () => number = Date.now, changed: () => void = () => {}) {
     this.#sql = sql;
     this.#agents = agents;
     this.#now = now;
+    this.#changed = changed;
   }
 
   send(from: string, request: SendInput): { task: Task; duplicate: boolean } {
@@ -80,7 +85,7 @@ export class Tasks {
         `"${input.to}" does not receive tasks. Call ramal_list_agents to find one that does.`,
       );
     }
-    return this.#sql.transaction(() => {
+    const sent = this.#sql.transaction(() => {
       const known = this.#findByKey(from, input) ?? this.#findOpenCopy(from, input);
       const task = known ?? this.#insert(from, input);
       if (input.idempotency_key !== undefined) {
@@ -93,11 +98,13 @@ export class Tasks {
       }
       return { task, duplicate: known !== undefined };
     });
+    if (!sent.duplicate) this.#changed();
+    return sent;
   }
 
   get(viewer: string, id: string): Task {
-    const task = this.#find(id);
-    if (!task || (task.from !== viewer && task.to !== viewer)) throw notFound(id);
+    const task = this.#visible(viewer, id);
+    this.#markSeen(viewer, [task]);
     return task;
   }
 
@@ -115,19 +122,62 @@ export class Tasks {
       this.#now() - RESULTS_WINDOW_MS,
       limit + 1,
     );
+    const shown = { to_do: to_do.slice(0, limit).map(toTask), results: results.slice(0, limit).map(toTask) };
+    this.#markSeen(agent, [...shown.to_do, ...shown.results]);
     return {
-      to_do: to_do.slice(0, limit).map(toTask),
+      ...shown,
       more_to_do: to_do.length > limit,
-      results: results.slice(0, limit).map(toTask),
       more_results: results.length > limit,
     };
   }
 
+  /** Counts what this agent has not seen yet. Each task is counted once. Undefined when there is nothing. */
+  takeNews(agent: string): { to_do: number; results: number } | undefined {
+    const news = this.#sql.transaction(() => ({
+      to_do: this.#sql.run(
+        `UPDATE tasks SET receiver_notified = 1
+         WHERE to_agent = ? AND status = 'pending' AND receiver_notified = 0 RETURNING id`,
+        agent,
+      ).length,
+      results: this.#sql.run(
+        `UPDATE tasks SET sender_notified = 1
+         WHERE from_agent = ? AND status IN ('done', 'failed') AND sender_notified = 0 RETURNING id`,
+        agent,
+      ).length,
+    }));
+    return news.to_do + news.results > 0 ? news : undefined;
+  }
+
+  /** What a connector should be working on: new tasks, and the ones it had accepted before it stopped. */
+  forConnector(connector: string, busy: string[]): Task[] {
+    return this.#sql
+      .run(
+        `SELECT t.* FROM tasks t JOIN agents a ON a.id = t.to_agent
+         WHERE a.connector_id = ?
+           AND (t.status = 'pending' OR (t.status = 'in_progress' AND t.accepted_by = 'connector'))
+           AND t.id NOT IN (SELECT value FROM json_each(?))
+         ORDER BY t.created_at, t.rowid LIMIT 20`,
+        connector,
+        JSON.stringify(busy),
+      )
+      .map(toTask);
+  }
+
+  updateAsConnector(connector: string, id: string, input: UpdateInput): Task {
+    const task = this.#find(id);
+    if (!task || this.#agents.connectorOf(task.to) !== connector) throw notFound(id);
+    return this.#update(task, input, 'connector');
+  }
+
   update(agent: string, id: string, input: UpdateInput): Task {
-    const task = this.get(agent, id);
+    const task = this.#visible(agent, id);
     if (task.to !== agent) {
       throw new HubError('not_your_task', `you sent task "${id}", so only "${task.to}" can change it.`);
     }
+    return this.#update(task, input, 'agent');
+  }
+
+  #update(task: Task, input: UpdateInput, by: 'agent' | 'connector'): Task {
     const accepting = input.action === 'accept';
     const text = input.text?.trim() ? input.text : null;
     if (!accepting && text === null) {
@@ -137,16 +187,43 @@ export class Tasks {
       );
     }
     // The status check lives in the UPDATE itself, so two sessions can never both win.
-    const [row] = this.#sql.run(
-      'UPDATE tasks SET status = ?, result = ?, updated_at = ? WHERE id = ? AND status = ? RETURNING *',
-      accepting ? 'in_progress' : input.action === 'done' ? 'done' : 'failed',
-      accepting ? null : text,
-      this.#now(),
-      id,
-      accepting ? 'pending' : 'in_progress',
-    );
-    if (!row) throw invalidTransition(this.get(agent, id), input.action);
+    const now = this.#now();
+    const [row] = accepting
+      ? this.#sql.run(
+          `UPDATE tasks SET status = 'in_progress', accepted_by = ?, accepted_at = ?, updated_at = ?,
+             receiver_notified = 1 WHERE id = ? AND status = 'pending' RETURNING *`,
+          by,
+          now,
+          now,
+          task.id,
+        )
+      : this.#sql.run(
+          `UPDATE tasks SET status = ?, result = ?, updated_at = ?
+           WHERE id = ? AND status = 'in_progress' AND accepted_by = ? RETURNING *`,
+          input.action === 'done' ? 'done' : 'failed',
+          text,
+          now,
+          task.id,
+          by,
+        );
+    if (!row) throw invalidTransition(this.#find(task.id)!, input.action);
+    this.#changed();
     return toTask(row);
+  }
+
+  #visible(viewer: string, id: string): Task {
+    const task = this.#find(id);
+    if (!task || (task.from !== viewer && task.to !== viewer)) throw notFound(id);
+    return task;
+  }
+
+  /** What an agent already read should not wake it up later. */
+  #markSeen(viewer: string, tasks: Task[]): void {
+    for (const { id, from, status } of tasks) {
+      const ended = status === 'done' || status === 'failed';
+      if (from !== viewer) this.#sql.run('UPDATE tasks SET receiver_notified = 1 WHERE id = ?', id);
+      else if (ended) this.#sql.run('UPDATE tasks SET sender_notified = 1 WHERE id = ?', id);
+    }
   }
 
   #find(id: string): Task | undefined {
@@ -210,7 +287,7 @@ export class Tasks {
   /** A task without reply_to opens a conversation; with it, it joins one, up to the limit. */
   #place(from: string, input: SendInput, id: string): { conversation: string; hop: number } {
     if (input.reply_to === undefined) return { conversation: id, hop: 1 };
-    const parent = this.get(from, input.reply_to);
+    const parent = this.#visible(from, input.reply_to);
     if (parent.from !== input.to && parent.to !== input.to) throw notFound(input.reply_to);
     const [row] = this.#sql.run(
       'SELECT COUNT(*) AS total FROM tasks WHERE conversation_id = ?',

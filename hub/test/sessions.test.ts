@@ -22,14 +22,10 @@ beforeEach(() => {
   agents.allow('dev', 'closed');
 });
 
-const withSessions = (sessions: FixtureSession[]) =>
-  new Sessions(
-    agents,
-    new Map([
-      ['reviewer', new FixtureSource(sessions)],
-      ['closed', new FixtureSource(sessions)],
-    ]),
-  );
+const withSessions = (sessions: FixtureSession[]) => {
+  const source = new FixtureSource(sessions);
+  return new Sessions(agents, (agent) => (['reviewer', 'closed'].includes(agent) ? source : undefined));
+};
 
 const withTexts = (...texts: string[]) =>
   withSessions([
