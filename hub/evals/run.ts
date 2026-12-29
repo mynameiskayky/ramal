@@ -62,8 +62,8 @@ function problems(question: Question, tools: string[], answer: string): string[]
   if (tools[0] !== question.first_tool) found.push(`first tool was ${tools[0] ?? 'none'}, expected ${question.first_tool}`);
   const forbidden = tools.filter((tool) => !READ_TOOLS.includes(tool));
   if (forbidden.length) found.push(`called ${forbidden.join(', ')}`);
-  if (!answer.toLowerCase().includes(question.answer_includes.toLowerCase())) {
-    found.push(`answer lacks "${question.answer_includes}": ${answer.slice(0, 200)}`);
+  if (!new RegExp(question.answer, 'is').test(answer)) {
+    found.push(`answer does not match /${question.answer}/: ${answer.slice(0, 200)}`);
   }
   return found;
 }
@@ -72,6 +72,10 @@ const wanted = process.argv.slice(2).map(Number);
 const selected = questions
   .map((question, index) => ({ question, number: index + 1 }))
   .filter(({ number }) => wanted.length === 0 || wanted.includes(number));
+if (selected.length === 0) {
+  console.error(`No such question. Use numbers from 1 to ${questions.length}.`);
+  process.exit(1);
+}
 
 const demo = await startDemoHub(0);
 const dir = await mkdtemp(join(tmpdir(), 'ramal-evals-'));

@@ -27,6 +27,13 @@ export interface SendInput {
   reply_to?: string | undefined;
 }
 
+export interface Inbox {
+  to_do: Task[];
+  more_to_do: boolean;
+  results: Task[];
+  more_results: boolean;
+}
+
 export interface UpdateInput {
   action: 'accept' | 'done' | 'fail';
   text?: string | undefined;
@@ -63,7 +70,9 @@ export class Tasks {
     this.#now = now;
   }
 
-  send(from: string, input: SendInput): { task: Task; duplicate: boolean } {
+  send(from: string, request: SendInput): { task: Task; duplicate: boolean } {
+    // SQLite stores half an emoji as another character, which would make a retry look different.
+    const input = { ...request, text: request.text.toWellFormed() };
     const receiver = this.#agents.requireVisible(from, input.to);
     if (!receiver.capabilities.includes('receive_tasks')) {
       throw new HubError(
@@ -92,21 +101,26 @@ export class Tasks {
     return task;
   }
 
-  inbox(agent: string, limit: number): { to_do: Task[]; results: Task[] } {
+  inbox(agent: string, limit: number): Inbox {
     const to_do = this.#sql.run(
       `SELECT * FROM tasks WHERE to_agent = ? AND status IN ('pending', 'in_progress')
        ORDER BY created_at, rowid LIMIT ?`,
       agent,
-      limit,
+      limit + 1,
     );
     const results = this.#sql.run(
       `SELECT * FROM tasks WHERE from_agent = ? AND status IN ('done', 'failed') AND updated_at >= ?
        ORDER BY updated_at DESC, rowid DESC LIMIT ?`,
       agent,
       this.#now() - RESULTS_WINDOW_MS,
-      limit,
+      limit + 1,
     );
-    return { to_do: to_do.map(toTask), results: results.map(toTask) };
+    return {
+      to_do: to_do.slice(0, limit).map(toTask),
+      more_to_do: to_do.length > limit,
+      results: results.slice(0, limit).map(toTask),
+      more_results: results.length > limit,
+    };
   }
 
   update(agent: string, id: string, input: UpdateInput): Task {

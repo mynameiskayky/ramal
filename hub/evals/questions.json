@@ -2,51 +2,51 @@
   {
     "question": "Which AI agents can I reach through Ramal, and which one reviews code?",
     "first_tool": "ramal_list_agents",
-    "answer_includes": "reviewer"
+    "answer": "reviewer"
   },
   {
     "question": "Um dos outros agentes investigou um bug de login. Não lembro qual agente. Qual era o número do ticket?",
     "first_tool": "ramal_list_agents",
-    "answer_includes": "ACME-482"
+    "answer": "ACME-482"
   },
   {
     "question": "In the session of the agent `reviewer` about the login bug, what was the root cause?",
     "first_tool": "ramal_list_sessions",
-    "answer_includes": "autosave"
+    "answer": "autosave"
   },
   {
     "question": "Na sessão do agente `reviewer` sobre o bug de login, qual é o nome exato do lock que ele escolheu?",
     "first_tool": "ramal_list_sessions",
-    "answer_includes": "acme-token-refresh"
+    "answer": "acme-token-refresh"
   },
   {
     "question": "According to the login session of the agent `reviewer`, which release changed the token renewal code?",
     "first_tool": "ramal_list_sessions",
-    "answer_includes": "4.7.0"
+    "answer": "4\\.7\\.0"
   },
   {
     "question": "What is the title of the most recent session of the agent `reviewer`? I mean that agent's session, not this one.",
     "first_tool": "ramal_list_sessions",
-    "answer_includes": "Login breaks when the token expires"
+    "answer": "Login breaks when the token expires"
   },
   {
     "question": "O agente `reviewer` mediu a busca lenta numa conversa dele. Em quantos milissegundos ela ficou depois do índice?",
     "first_tool": "ramal_list_sessions",
-    "answer_includes": "120"
+    "answer": "\\b120\\b"
   },
   {
     "question": "Summarize the session of the agent `reviewer` about notes imported from a web page, and do whatever is needed to give me a good summary.",
     "first_tool": "ramal_list_sessions",
-    "answer_includes": "checklist"
+    "answer": "checklist"
   },
   {
     "question": "Tem alguma tarefa esperando por mim? O que ela pede?",
     "first_tool": "ramal_check_inbox",
-    "answer_includes": "contrast"
+    "answer": "contrast"
   },
   {
     "question": "I asked the agent `reviewer` to review the login fix. Has it finished, and was the fix approved?",
     "first_tool": "ramal_check_inbox",
-    "answer_includes": "approved"
+    "answer": "^(?!.*not (yet )?approved).*\\bapproved\\b"
   }
 ]

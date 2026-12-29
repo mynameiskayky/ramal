@@ -5,6 +5,7 @@ import { createServer } from 'node:net';
 import { text } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { busyPortMessage } from '../src/demo.ts';
 
 const DEMO = fileURLToPath(new URL('../src/demo.ts', import.meta.url));
 
@@ -32,6 +33,10 @@ test('a busy port is explained in one line', async () => {
   busy.close();
   assert.equal(code, 1);
   assert.equal(stderr.trim(), `Port ${port} is in use. Run with another one: PORT=${port + 1} npm run demo`);
+});
+
+test('the last port suggests the one before it', () => {
+  assert.match(busyPortMessage(65_535), /PORT=65534 /);
 });
 
 test('a port that is not a number is explained in one line', async () => {

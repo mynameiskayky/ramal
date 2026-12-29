@@ -18,10 +18,18 @@ beforeEach(() => {
   }
   agents.allow('dev', 'reviewer');
   agents.allow('dev', 'outsider');
+  agents.add({ id: 'closed', description: 'closed', capabilities: ['receive_tasks'] });
+  agents.allow('dev', 'closed');
 });
 
 const withSessions = (sessions: FixtureSession[]) =>
-  new Sessions(agents, new Map([['reviewer', new FixtureSource(sessions)]]));
+  new Sessions(
+    agents,
+    new Map([
+      ['reviewer', new FixtureSource(sessions)],
+      ['closed', new FixtureSource(sessions)],
+    ]),
+  );
 
 const withTexts = (...texts: string[]) =>
   withSessions([
@@ -73,6 +81,7 @@ test('listing returns metadata only, newest first, and can be filtered and paged
   const first = await sessions.list('dev', 'reviewer', { limit: 1 });
   const second = await sessions.list('dev', 'reviewer', { limit: 1, cursor: first.next_cursor! });
   assert.deepEqual([...first.sessions, ...second.sessions], all.sessions.slice(0, 2));
+  assert.equal(all.next_cursor, null);
 });
 
 test('pages walk back to the first message without gaps', async () => {
@@ -100,6 +109,12 @@ test('a page never passes 40,000 characters', async () => {
   assert.deepEqual(next.messages.map((m) => m.text[0]), ['b']);
 });
 
+test('many small messages also stop at 40,000 characters', async () => {
+  const sessions = withTexts(...Array.from({ length: 20 }, () => 'x'.repeat(5_000)));
+  const page = await sessions.read('dev', 'reviewer', { session_id: 'big', limit: 50 });
+  assert.deepEqual([page.messages.length, page.next_cursor], [8, '12']);
+});
+
 test('one giant message is cut and flagged', async () => {
   const sessions = withTexts('first', 'x'.repeat(90_000));
   const page = await sessions.read('dev', 'reviewer', { session_id: 'big', limit: 50 });
@@ -125,5 +140,6 @@ test('refuses agents that cannot be reached or have no sessions to share', async
   const sessions = withSessions(fixtures);
   await assert.rejects(sessions.list('reviewer', 'dev', { limit: 20 }), /agent_not_found/);
   await assert.rejects(sessions.list('dev', 'outsider', { limit: 20 }), /not_supported/);
+  await assert.rejects(sessions.list('dev', 'closed', { limit: 20 }), /not_supported/);
   await assert.rejects(sessions.read('dev', 'outsider', { session_id: 'x', limit: 20 }), /not_supported/);
 });

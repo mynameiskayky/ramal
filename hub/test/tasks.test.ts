@@ -5,6 +5,7 @@ import { openSqlite, type Sql } from '../src/db.ts';
 import { Tasks } from '../src/tasks.ts';
 
 const DAY = 24 * 60 * 60 * 1000;
+const EMPTY = { to_do: [], more_to_do: false, results: [], more_results: false };
 
 let sql: Sql;
 let tasks: Tasks;
@@ -77,6 +78,20 @@ test('same key with other content is a conflict', () => {
   );
 });
 
+test('the same text to another agent, or as a reply, is another task', () => {
+  const a = send('run the tests').task;
+  const other = tasks.send('dev', { to: 'outsider', text: 'run the tests' });
+  const reply = send('run the tests', { reply_to: a.id });
+  assert.deepEqual([other.duplicate, reply.duplicate], [false, false]);
+  assert.equal(new Set([a.id, other.task.id, reply.task.id]).size, 3);
+});
+
+test('text with half an emoji can be sent again with the same key', () => {
+  const text = 'bad \ud83d end';
+  const a = send(text, { idempotency_key: 'k-1' });
+  assert.deepEqual([send(text, { idempotency_key: 'k-1' }).task.id, send(text).task.id], [a.task.id, a.task.id]);
+});
+
 test('two agents can use the same key', () => {
   const a = send('x', { idempotency_key: 'k-1' });
   const b = tasks.send('reviewer', { to: 'dev', text: 'x', idempotency_key: 'k-1' });
@@ -108,10 +123,10 @@ test('done and fail need a text', () => {
 test('the result reaches the sender and leaves the to-do list', () => {
   const { task } = send();
   assert.deepEqual(tasks.inbox('reviewer', 20).to_do.map((t) => t.id), [task.id]);
-  assert.deepEqual(tasks.inbox('dev', 20), { to_do: [], results: [] });
+  assert.deepEqual(tasks.inbox('dev', 20), EMPTY);
   finish(task.id);
   assert.equal(tasks.inbox('dev', 20).results[0]?.result, 'looks good');
-  assert.deepEqual(tasks.inbox('reviewer', 20), { to_do: [], results: [] });
+  assert.deepEqual(tasks.inbox('reviewer', 20), EMPTY);
 });
 
 test('the inbox is ordered, limited, and drops results after a day', () => {
@@ -120,11 +135,15 @@ test('the inbox is ordered, limited, and drops results after a day', () => {
     return send(text).task.id;
   });
   assert.deepEqual(tasks.inbox('reviewer', 2).to_do.map((t) => t.id), ids.slice(0, 2));
+  assert.equal(tasks.inbox('reviewer', 2).more_to_do, true);
+  assert.equal(tasks.inbox('reviewer', 3).more_to_do, false);
   for (const id of ids) {
     now += 1;
     finish(id);
   }
   assert.deepEqual(tasks.inbox('dev', 2).results.map((t) => t.id), [ids[2], ids[1]]);
+  assert.equal(tasks.inbox('dev', 2).more_results, true);
+  assert.equal(tasks.inbox('dev', 3).more_results, false);
   now += DAY + 1;
   assert.deepEqual(tasks.inbox('dev', 20).results, []);
 });
@@ -147,6 +166,9 @@ test('an outsider sees the same error as for a missing id', () => {
 test('the sender cannot accept or finish the task', () => {
   const { task } = send();
   assert.throws(() => tasks.update('dev', task.id, { action: 'accept' }), /not_your_task/);
+  tasks.update('reviewer', task.id, { action: 'accept' });
+  assert.throws(() => tasks.update('dev', task.id, { action: 'done', text: 'x' }), /not_your_task/);
+  assert.throws(() => tasks.update('dev', task.id, { action: 'fail', text: 'x' }), /not_your_task/);
 });
 
 test('refuses agents that cannot be reached or do not take tasks', () => {

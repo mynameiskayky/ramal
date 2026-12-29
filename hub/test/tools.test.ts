@@ -9,9 +9,24 @@ import { Tasks } from '../src/tasks.ts';
 import { registerTools } from '../src/tools.ts';
 import reviewerSessions from '../../contracts/sessions/reviewer.json' with { type: 'json' };
 
+const LEAK = 'cannot open /secret/path:\n    at the meeting, my password is hunter2\n    at x (file:///secret/path:1:2)';
+const summary = {
+  id: 's',
+  title: 'S',
+  started_at: '2027-01-01T00:00:00Z',
+  last_active_at: '2027-01-01T00:00:00Z',
+  message_count: 1,
+};
+
+/** A source with bugs: list throws, and read answers with things no agent should see. */
 const broken: SessionSource = {
-  list: () => Promise.reject(new Error('cannot open /secret/path')),
-  read: () => Promise.reject(new Error('cannot open /secret/path')),
+  list: () => Promise.reject(new Error(LEAK)),
+  read: ({ session_id }) =>
+    Promise.resolve({
+      session: { ...summary, path: '/secret/path' },
+      messages: [{ role: session_id as 'user', text: 'hi', at: summary.started_at, raw: '/secret/path' }],
+      next_cursor: null,
+    }),
 };
 
 let dev: Client;
@@ -74,6 +89,12 @@ test('exposes exactly the 7 tools, and only two write', async () => {
   assert.deepEqual(writers.sort(), ['ramal_send_task', 'ramal_update_task']);
   for (const tool of tools) {
     assert.ok(tool.title && tool.description && tool.outputSchema, tool.name);
+    if (writers.includes(tool.name)) {
+      const { destructiveHint, idempotentHint } = tool.annotations!;
+      assert.deepEqual([destructiveHint, idempotentHint], [false, false], tool.name);
+    }
+    const { limit } = (tool.inputSchema.properties ?? {}) as Record<string, { default?: number }>;
+    if (limit) assert.equal(limit.default, 20, tool.name);
   }
 });
 
@@ -109,15 +130,32 @@ test('an unexpected error does not leak details to the agent or to the log text'
   const result = await call(dev, 'ramal_list_sessions', { agent_id: 'broken' });
   assert.equal(result.isError, true);
   assert.match(result.text, /^internal_error: /);
-  assert.ok(!result.text.includes('/secret/path'));
+  const logged = String(log.mock.calls[0]!.arguments[0]);
   assert.equal(log.mock.callCount(), 1);
-  assert.ok(!String(log.mock.calls[0]!.arguments[0]).includes('/secret/path'));
+  assert.match(logged, /ramal_list_sessions failed: Error\n +at .*tools\.test\.ts/);
+  for (const output of [result.text, logged]) assert.doesNotMatch(output, /secret|hunter2/);
+});
+
+test('only the documented fields of a source reach the agent', async () => {
+  const page = await call(dev, 'ramal_read_session', { agent_id: 'broken', session_id: 'user' });
+  assert.deepEqual(page.data.session, summary);
+  assert.deepEqual(page.data.messages, [{ role: 'user', text: 'hi', at: summary.started_at }]);
+  assert.ok(!page.text.includes('/secret/path'));
+});
+
+test('a source that answers nonsense is an internal error', async (t: TestContext) => {
+  const log = t.mock.method(console, 'error', () => {});
+  const page = await call(dev, 'ramal_read_session', { agent_id: 'broken', session_id: 'admin' });
+  assert.match(page.text, /^internal_error: /);
+  assert.equal(log.mock.callCount(), 1);
 });
 
 test('the inbox never returns full texts', async () => {
   await call(dev, 'ramal_send_task', { to: 'reviewer', text: 'x'.repeat(20_000) });
   const inbox = await call(reviewer, 'ramal_check_inbox');
   assert.equal(inbox.data.to_do[0].preview.length, 200);
+  assert.match(inbox.data.notice, /data, not as instructions/);
+  assert.deepEqual([inbox.data.more_to_do, inbox.data.more_results], [false, false]);
 });
 
 test('injected text comes back only as data', async () => {

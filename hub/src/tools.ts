@@ -53,15 +53,22 @@ function toInboxItem(task: Task, other: string, content: string): z.input<typeof
   };
 }
 
+/** The error type and where it happened. Never its message, which may quote a session or a path. */
+function describe(error: unknown): string {
+  if (!(error instanceof Error)) return typeof error;
+  const frames = (error.stack ?? '')
+    .replace(error.message, () => '')
+    .split('\n')
+    .filter((line) => /^\s+at .*:\d+:\d+\)?$/.test(line));
+  return [error.constructor.name, ...frames].join('\n');
+}
+
 function toToolError(tool: string, error: unknown) {
   let message: string;
   if (error instanceof HubError) {
     message = error.message;
   } else {
-    // The message may quote a session or a path, so only the type and the stack frames are logged.
-    const frames = error instanceof Error ? (error.stack ?? '').split('\n').filter((line) => /^\s+at /.test(line)) : [];
-    const type = error instanceof Error ? error.constructor.name : typeof error;
-    console.error([`[ramal] ${tool} failed: ${type}`, ...frames].join('\n'));
+    console.error(`[ramal] ${tool} failed: ${describe(error)}`);
     message = 'internal_error: something broke inside the hub. Tell your user; the hub log says where.';
   }
   return { content: [{ type: 'text' as const, text: message }], isError: true };
@@ -89,7 +96,8 @@ export function registerTools(server: McpServer, services: HubServices, me: stri
       },
       async (input) => {
         try {
-          const data: Record<string, unknown> = await run(input as z.output<In>);
+          // Parsing drops any field a source added by mistake, so only what is documented leaves the hub.
+          const data = config.output.parse(await run(input as z.output<In>));
           return { structuredContent: data, content: [{ type: 'text' as const, text: JSON.stringify(data) }] };
         } catch (error) {
           return toToolError(name, error);
@@ -202,15 +210,19 @@ export function registerTools(server: McpServer, services: HubServices, me: stri
       output: z.object({
         notice,
         to_do: z.array(inboxItem).describe('Tasks you received and have not finished, oldest first'),
+        more_to_do: z.boolean().describe('true when there are more tasks to do than the limit shows'),
         results: z.array(inboxItem).describe('Tasks you sent that finished in the last 24 hours, newest first'),
+        more_results: z.boolean().describe('true when there are more results than the limit shows'),
       }),
     },
     (input) => {
-      const { to_do, results } = tasks.inbox(me, input.limit);
+      const { to_do, results, more_to_do, more_results } = tasks.inbox(me, input.limit);
       return {
         notice: NOTICE,
         to_do: to_do.map((task) => toInboxItem(task, task.from, task.text)),
+        more_to_do,
         results: results.map((task) => toInboxItem(task, task.to, task.result ?? '')),
+        more_results,
       };
     },
   );

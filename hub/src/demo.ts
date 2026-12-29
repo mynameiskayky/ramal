@@ -124,6 +124,11 @@ Try it as dev:
 `;
 }
 
+export function busyPortMessage(port: number): string {
+  const other = port < 65_535 ? port + 1 : port - 1;
+  return `Port ${port} is in use. Run with another one: PORT=${other} npm run demo`;
+}
+
 async function main(): Promise<void> {
   const port = Number(process.env.PORT || DEFAULT_PORT);
   if (!Number.isInteger(port) || port < 0 || port > 65_535) {
@@ -136,7 +141,7 @@ async function main(): Promise<void> {
     demo = await startDemoHub(port);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw error;
-    console.error(`Port ${port} is in use. Run with another one: PORT=${port + 1} npm run demo`);
+    console.error(busyPortMessage(port));
     process.exitCode = 1;
     return;
   }
