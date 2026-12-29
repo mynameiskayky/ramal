@@ -1,0 +1,28 @@
+{
+  "name": "@ramal/hub",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Ramal hub: lets AI agents read each other's sessions and hand each other tasks over MCP",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24.15.0"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm test",
+    "demo": "node src/demo.ts",
+    "evals": "node evals/run.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/node": "2.1.3",
+    "@modelcontextprotocol/server": "2.6.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.6.0",
+    "@types/node": "24.19.5",
+    "typescript": "7.1.2"
+  }
+}
