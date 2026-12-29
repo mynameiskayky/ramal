@@ -1,0 +1,41 @@
+[
+  {
+    "id": "ses-dark-mode",
+    "title": "Dark mode for the editor",
+    "started_at": "2027-01-04T16:00:00Z",
+    "last_active_at": "2027-01-04T16:10:00Z",
+    "shared": true,
+    "messages": [
+      {
+        "role": "user",
+        "text": "Add dark mode to the Acme Notes editor.",
+        "at": "2027-01-04T16:00:00Z"
+      },
+      {
+        "role": "assistant",
+        "text": "I will use CSS variables, so the colours change without a reload.",
+        "at": "2027-01-04T16:02:00Z"
+      },
+      {
+        "role": "user",
+        "text": "Follow the system setting?",
+        "at": "2027-01-04T16:04:00Z"
+      },
+      {
+        "role": "assistant",
+        "text": "Yes, with a switch in the settings page to override it.",
+        "at": "2027-01-04T16:06:00Z"
+      },
+      {
+        "role": "user",
+        "text": "Is it done?",
+        "at": "2027-01-04T16:08:00Z"
+      },
+      {
+        "role": "assistant",
+        "text": "Almost. The code blocks still need colours with enough contrast.",
+        "at": "2027-01-04T16:10:00Z"
+      }
+    ]
+  }
+]
