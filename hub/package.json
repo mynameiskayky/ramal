@@ -12,6 +12,8 @@
     "test": "node --test \"test/*.test.ts\"",
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm test",
+    "start": "node src/main.ts",
+    "admin": "node src/admin.ts",
     "demo": "node src/demo.ts",
     "evals": "node evals/run.ts"
   },

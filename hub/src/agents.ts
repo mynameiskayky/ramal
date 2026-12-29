@@ -1,6 +1,6 @@
-import { createHash, randomBytes } from 'node:crypto';
 import type { Row, Sql } from './db.ts';
 import { HubError } from './errors.ts';
+import { hashToken, newToken } from './tokens.ts';
 
 export const CAPABILITIES = ['receive_tasks', 'share_sessions'] as const;
 export type Capability = (typeof CAPABILITIES)[number];
@@ -11,10 +11,16 @@ export interface Agent {
   capabilities: Capability[];
 }
 
-const AGENT_ID = /^[a-z][a-z0-9-]{1,31}$/;
 const COLUMNS = 'a.id, a.description, a.capabilities';
 
-const hash = (token: string) => createHash('sha256').update(token).digest('hex');
+/** Agents and connectors share one id format. */
+export function assertId(id: string): void {
+  if (/^[a-z][a-z0-9-]{1,31}$/.test(id)) return;
+  throw new HubError(
+    'invalid_input',
+    'an id needs 2 to 32 lowercase letters, digits or hyphens, starting with a letter.',
+  );
+}
 
 function toAgent(row: Row): Agent {
   return {
@@ -33,33 +39,36 @@ export class Agents {
   }
 
   /** Returns the token. Only its hash is stored, so this is the only time it can be read. */
-  add(agent: Agent): string {
-    if (!AGENT_ID.test(agent.id)) {
-      throw new HubError(
-        'invalid_input',
-        'an agent id needs 2 to 32 lowercase letters, digits or hyphens, starting with a letter.',
-      );
-    }
+  add(agent: Agent, connector: string | null = null): string {
+    assertId(agent.id);
     if (this.#exists(agent.id)) {
       throw new HubError('invalid_input', `agent "${agent.id}" already exists. Pick another id.`);
     }
-    const token = `rml_${randomBytes(32).toString('base64url')}`;
     this.#sql.run(
-      'INSERT INTO agents (id, description, capabilities, token_hash) VALUES (?, ?, ?, ?)',
+      'INSERT INTO agents (id, description, capabilities, connector_id) VALUES (?, ?, ?, ?)',
       agent.id,
       agent.description,
       JSON.stringify(agent.capabilities),
-      hash(token),
+      connector,
     );
+    return this.renew(agent.id);
+  }
+
+  /** Replaces the token. The old one, if any, stops working. */
+  renew(id: string): string {
+    if (!this.#exists(id)) throw notFound(id);
+    const token = newToken('rml');
+    this.#sql.run('UPDATE agents SET token_hash = ? WHERE id = ?', hashToken(token), id);
     return token;
   }
 
   authenticate(token: string): Agent | null {
-    const [row] = this.#sql.run(`SELECT ${COLUMNS} FROM agents a WHERE a.token_hash = ?`, hash(token));
+    const [row] = this.#sql.run(`SELECT ${COLUMNS} FROM agents a WHERE a.token_hash = ?`, hashToken(token));
     return row ? toAgent(row) : null;
   }
 
   revoke(id: string): void {
+    if (!this.#exists(id)) throw notFound(id);
     this.#sql.run('UPDATE agents SET token_hash = NULL WHERE id = ?', id);
   }
 
@@ -68,6 +77,10 @@ export class Agents {
     if (from === to) throw new HubError('invalid_input', 'an agent cannot be linked to itself.');
     for (const id of [from, to]) if (!this.#exists(id)) throw notFound(id);
     this.#sql.run('INSERT OR IGNORE INTO links (from_agent, to_agent) VALUES (?, ?)', from, to);
+  }
+
+  deny(from: string, to: string): void {
+    this.#sql.run('DELETE FROM links WHERE from_agent = ? AND to_agent = ?', from, to);
   }
 
   visibleTo(id: string): Agent[] {
@@ -87,6 +100,16 @@ export class Agents {
     );
     if (!row) throw notFound(to);
     return toAgent(row);
+  }
+
+  all(): Agent[] {
+    return this.#sql.run(`SELECT ${COLUMNS} FROM agents a ORDER BY a.id`).map(toAgent);
+  }
+
+  /** The connector that serves this agent, if any. */
+  connectorOf(id: string): string | null {
+    const [row] = this.#sql.run('SELECT connector_id FROM agents WHERE id = ?', id);
+    return (row?.connector_id as string | null | undefined) ?? null;
   }
 
   #exists(id: string): boolean {

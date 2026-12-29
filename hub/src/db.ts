@@ -10,10 +10,16 @@ export interface Sql {
 }
 
 const SCHEMA = `
+CREATE TABLE IF NOT EXISTS connectors (
+  id TEXT PRIMARY KEY,
+  token_hash TEXT UNIQUE
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS agents (
   id TEXT PRIMARY KEY,
   description TEXT NOT NULL,
   capabilities TEXT NOT NULL,
+  connector_id TEXT REFERENCES connectors (id),
   token_hash TEXT UNIQUE
 ) STRICT;
 
@@ -34,7 +40,11 @@ CREATE TABLE IF NOT EXISTS tasks (
   conversation_id TEXT NOT NULL,
   hop INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  accepted_at INTEGER,
+  accepted_by TEXT,
+  receiver_notified INTEGER NOT NULL DEFAULT 0,
+  sender_notified INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS task_keys (
@@ -50,7 +60,9 @@ CREATE INDEX IF NOT EXISTS tasks_sent ON tasks (from_agent, status, updated_at);
 `;
 
 export function openSqlite(path: string): Sql {
-  const db = new DatabaseSync(path);
+  // The hub and the admin command open the same file, so each waits for the other's lock.
+  const db = new DatabaseSync(path, { timeout: 5_000 });
+  db.exec('PRAGMA journal_mode = WAL');
   db.exec(SCHEMA);
   return {
     run: (query, ...params) => db.prepare(query).all(...params).map((row) => ({ ...row }) as Row),
