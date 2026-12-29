@@ -1,0 +1,13 @@
+{
+  "hub": "http://127.0.0.1:8787",
+  "agents": {
+    "dev": {
+      "hermes": "http://127.0.0.1:8642",
+      "profile": "dev",
+      "key_env": "RAMAL_HERMES_DEV_KEY",
+      "tasks_from": ["claude-code"],
+      "sessions_to": ["claude-code"],
+      "shared_sessions": ["20261229_101500_ab12cd"]
+    }
+  }
+}

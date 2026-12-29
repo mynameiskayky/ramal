@@ -107,10 +107,21 @@ func hasStatus(err error, status int) bool {
 	return errors.As(err, &refused) && refused.Status == status
 }
 
+type hermesFeatures struct {
+	RunSubmission    bool `json:"run_submission"`
+	SessionResources bool `json:"session_resources"`
+	RunsIdempotency  struct {
+		Supported bool `json:"supported"`
+	} `json:"runs_idempotency"`
+}
+
 // check proves that Hermes is up, the profile exists and the key is right.
-func (h *hermes) check(ctx context.Context) error {
-	var reply struct{}
-	return h.call(ctx, http.MethodGet, "/v1/capabilities", nil, nil, &reply)
+func (h *hermes) check(ctx context.Context) (hermesFeatures, error) {
+	var reply struct {
+		Features hermesFeatures `json:"features"`
+	}
+	err := h.call(ctx, http.MethodGet, "/v1/capabilities", nil, nil, &reply)
+	return reply.Features, err
 }
 
 type hermesSession struct {

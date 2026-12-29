@@ -27,6 +27,7 @@ type fakeHermes struct {
 	keys     map[string]string // idempotency key -> run id
 	inputs   map[string]string // run id -> input
 	started  int
+	features object
 	// status answers GET /v1/runs/{id}. The default completes at once.
 	status func(id string) (int, object)
 	// refuse, when set, answers POST /v1/runs instead.
@@ -35,8 +36,11 @@ type fakeHermes struct {
 
 func newFakeHermes(t *testing.T) *fakeHermes {
 	f := &fakeHermes{messages: map[string][]object{}, keys: map[string]string{}, inputs: map[string]string{}}
+	f.features = object{"run_submission": true, "session_resources": true, "runs_idempotency": object{"supported": true}}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /p/dev/v1/capabilities", func(w http.ResponseWriter, _ *http.Request) { reply(w, 200, object{}) })
+	mux.HandleFunc("GET /p/dev/v1/capabilities", func(w http.ResponseWriter, _ *http.Request) {
+		reply(w, 200, object{"features": f.features})
+	})
 	mux.HandleFunc("GET /p/dev/api/sessions", f.list)
 	mux.HandleFunc("GET /p/dev/api/sessions/{id}", f.session)
 	mux.HandleFunc("GET /p/dev/api/sessions/{id}/messages", f.page)
@@ -176,6 +180,7 @@ type fakeHub struct {
 	answers   chan object
 	refuse    int
 	polls     int
+	news      []waitReply
 }
 
 func newFakeHub(t *testing.T) *fakeHub {
@@ -208,6 +213,13 @@ func (h *fakeHub) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		_ = json.NewEncoder(w).Encode(answer)
+	case "/wait":
+		h.polls++
+		news := waitReply{}
+		if len(h.news) > 0 {
+			news, h.news = h.news[0], h.news[1:]
+		}
+		_ = json.NewEncoder(w).Encode(news)
 	case "/connector/answer":
 		var call object
 		_ = json.NewDecoder(r.Body).Decode(&call)

@@ -238,7 +238,10 @@ func (c *connector) accept(ctx context.Context, item task) bool {
 			}
 			return false
 		}
-		err := openHermes(agent).check(ctx)
+		features, err := openHermes(agent).check(ctx)
+		if err == nil && !features.RunsIdempotency.Supported {
+			err = errNoIdempotency
+		}
 		if err == nil {
 			return c.move(ctx, item, "accept", "")
 		}
@@ -250,6 +253,9 @@ func (c *connector) accept(ctx context.Context, item task) bool {
 	}
 	return false
 }
+
+// Without idempotency keys, a restart could run the same task twice.
+var errNoIdempotency = errors.New("this Hermes is too old to receive tasks safely. Update it")
 
 const unknownOutcome = "outcome_unknown: this task may or may not have been done. It was not repeated. Check before sending it again."
 

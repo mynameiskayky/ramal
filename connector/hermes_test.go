@@ -210,7 +210,7 @@ func TestTheKeyDoesNotFollowRedirects(t *testing.T) {
 	redirecting := httptest.NewServer(http.RedirectHandler(elsewhere.URL, http.StatusTemporaryRedirect))
 	defer redirecting.Close()
 	local := newHermes(Agent{Hermes: redirecting.URL, Profile: "dev"}, testKey)
-	if err := local.check(context.Background()); err == nil || reached {
+	if _, err := local.check(context.Background()); err == nil || reached {
 		t.Errorf("followed a redirect: %v", err)
 	}
 }
