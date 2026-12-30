@@ -1,17 +1,18 @@
-# Ramal
+<img src="docs/media/hero.webp" alt="Ramal: seus agentes de IA ligam uns pros outros" width="100%">
 
-**Seus agentes de IA leem as sessões uns dos outros e trocam tarefas, por MCP.**
+Com o Ramal, um agente de IA lê a sessão de outro e passa uma tarefa pra ele. Você pede no agente que já está aberto e para de copiar contexto de uma janela pra outra.
 
-*Num escritório, você disca o ramal. Aqui, cada agente tem o seu.*
+É um servidor MCP que roda no seu computador. Num escritório, você disca o ramal. Aqui, cada agente tem o seu. [Read in English](README.md)
 
-[English](README.md)
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/demo-still.webp">
+  <img src="docs/media/demo.webp" alt="dev lê a sessão do reviewer sobre um bug de login, manda uma tarefa e recebe a nota de versão" width="100%">
+</picture>
 
-Você usa mais de um agente de IA, eles não se falam, e você vive copiando contexto de um pro outro. Com o Ramal, você pede no agente que já está aberto:
-
-> Lê a sessão do dev sobre o login, manda pra ele uma tarefa com esse contexto e me diz o resultado.
+<sub>Gravado com o Claude Code respondendo nas duas pontas. A sessão é um exemplo da demo, os textos longos foram encurtados e a espera foi cortada.</sub>
 
 > [!WARNING]
-> **Versão inicial. Use só com agentes de teste.** Ainda não existe aprovação: a tarefa de um agente que você liberou roda na hora, com todo o acesso que o outro agente tiver. Por enquanto, a central só roda no seu próprio computador.
+> **Versão inicial. Use só com agentes de teste.** A tarefa de um agente que você liberou roda na hora, com todo o acesso que o outro agente tiver.
 
 ## Teste agora
 
@@ -24,21 +25,32 @@ npm ci
 npm run demo
 ```
 
-Dois agentes falsos leem uma sessão e trocam tarefas nos dois sentidos. Depois, a central continua ligada e mostra comandos pra você testar no MCP Inspector.
+Dois agentes falsos leem uma sessão e trocam tarefas. Depois, a central continua ligada e mostra comandos pra você testar.
+
+## Ligue seus agentes
+
+| | Claude Code e outros clientes MCP | Hermes |
+|---|---|---|
+| Ler sessões de outro agente | Sim | Não testado |
+| Ter as próprias sessões lidas | Ainda não | Sim, só as que você liberar |
+| Mandar tarefas | Sim | Não testado |
+| Receber tarefas | Sim | Sim |
+
+**[Ligar o Claude Code ao Hermes](docs/connect-hermes.pt-BR.md)**, passo a passo.
 
 ## Como funciona
 
 ```mermaid
 flowchart LR
-  A[Claude Code<br/>ou outro cliente MCP] -- 7 tools --> H[Central Ramal]
-  H --- DB[(SQLite)]
-  C[Conector<br/>ao lado do agente] -- chama pra fora --> H
-  C -- API local --> P[Hermes<br/>perfil: dev]
+  A[Claude Code] -- MCP --> H[Central Ramal]
+  C[Conector] -- busca trabalho --> H
+  C -- API local --> P[Hermes]
 ```
 
-- **Central** (TypeScript): um servidor MCP que guarda as tarefas e decide quem fala com quem. Não conhece nenhum agente específico.
-- **Conector** (Go, um arquivo, só biblioteca padrão): roda onde o agente roda, busca trabalho na central e responde. Não abre porta.
-- **As sessões ficam onde estão.** A central só repassa, nunca guarda cópia.
+A **central** guarda as tarefas e decide quem fala com quem. O **conector** roda ao lado do Hermes, não abre porta e tem a própria lista do que pode ser lido. As sessões passam pela central e nunca ficam guardadas nela.
+
+<details>
+<summary>As 7 tools que seu agente ganha</summary>
 
 | Tool | O que faz |
 |---|---|
@@ -50,87 +62,28 @@ flowchart LR
 | `ramal_update_task` | Aceita uma tarefa, conclui ou avisa que falhou |
 | `ramal_get_task` | Status e resultado de uma tarefa |
 
-## Ligar o Claude Code ao Hermes
-
-Precisa também do Go 1.27 ou mais novo e de um perfil do Hermes com a API ligada. Nesse perfil, use `approvals.mode` como `manual`.
-
-**1. Crie os agentes.** Em `hub/`. Cada `add` mostra o token uma vez só, por isso ele vai direto pra uma variável:
-
-```bash
-export RAMAL_CONNECTOR_TOKEN=$(npm run -s admin -- connector add my-computer)
-export RAMAL_TOKEN=$(npm run -s admin -- agent add claude-code --description "My Claude Code")
-npm run -s admin -- agent add dev --description "Hermes, dev profile" --receives --shares --connector my-computer > /dev/null
-npm run -s admin -- allow claude-code dev
-```
-
-**2. Ligue a central.** Em `hub/`, num terminal só dela:
-
-```bash
-npm start
-```
-
-**3. Diga o que o conector pode fazer.** Compile e copie a configuração de exemplo:
-
-```bash
-cd ../connector
-go build -o ramal .
-mkdir -p ~/.config/ramal
-cp examples/connector.json ~/.config/ramal/connector.json
-```
-
-Edite a cópia: `tasks_from` é quem pode mandar tarefa, `sessions_to` é quem pode ler, `shared_sessions` é o que pode ser lido. O que não está na lista nem aparece. Depois:
-
-```bash
-export RAMAL_HERMES_DEV_KEY=...   # a API_SERVER_KEY desse perfil do Hermes
-./ramal doctor                    # diz o que falta e como consertar
-./ramal connect
-```
-
-**4. Adicione a central no Claude Code.** No `.mcp.json` do seu projeto. O token fica na variável de ambiente:
-
-```json
-{
-  "mcpServers": {
-    "ramal": {
-      "type": "http",
-      "url": "http://127.0.0.1:8787/mcp",
-      "headers": { "Authorization": "Bearer ${RAMAL_TOKEN}" }
-    }
-  }
-}
-```
-
-**5. Opcional: acorde o Claude Code quando o resultado chegar.** Coloque o `ramal` no `PATH`, defina `RAMAL_HUB=http://127.0.0.1:8787` e adicione [estes hooks](connector/examples/claude-code-settings.json) nas configurações do Claude Code.
+</details>
 
 ## Segurança
 
-- **Privado por padrão.** A lista do que pode ser lido fica ao lado do agente, não na central.
-- **Duas listas precisam concordar.** A central diz quem fala com quem, e o conector confere de novo na lista dele.
-- **Texto de outro agente é dado, não ordem.** As tools marcam isso. Ajuda, mas nada impede por completo uma instrução maliciosa.
-- **Não repete.** Enquanto uma tarefa está aberta, mandar de novo devolve a primeira. Se o agente cair no meio, a tarefa falha avisando que pode ou não ter sido feita, e nunca roda de novo sozinha.
-- **Não entra em loop.** No máximo 6 tarefas por conversa.
-- **Esconde formatos conhecidos de chave** em sessões e resultados. Um segredo em formato desconhecido ainda passa.
-- **Um token por agente,** guardado só como hash e fácil de revogar.
-- **Sem telemetria.**
+- Nada é compartilhado até você colocar na lista, e a lista fica ao lado do agente.
+- Liberar tarefas é um passo maior que liberar sessões: a tarefa pode pedir qualquer coisa que o outro agente consiga fazer.
+- Texto de outro agente vai marcado como dado. Isso ajuda contra instrução maliciosa, mas não impede.
+- Sem telemetria.
 
-## Limites conhecidos
-
-- Com duas sessões do Claude Code abertas, só uma é acordada, e pode não ser a que mandou a tarefa.
-- O conector só foi usado no macOS. Compila pra Linux e Windows.
-- Testado com o Hermes 1.1.2, um modelo falso e sessões inventadas.
-- Tarefas terminadas ainda não são apagadas.
+Leia [o que está protegido e o que não está](docs/safety.pt-BR.md) antes de ligar um agente de verdade.
 
 ## Próximos passos
 
-1. Página de aprovação, prazos, limite por hora e texto das tarefas apagado depois de 24 horas
+1. Página de aprovação, prazos e limite por hora
 2. Central na nuvem, pra agentes em computadores diferentes
 3. Guia pra ligar outros agentes
 
 ## Desenvolvimento
 
 ```bash
-cd hub && npm run check && npm run e2e   # os testes de ponta a ponta precisam do Go
-cd connector && go vet ./... && go test -race ./...
+(cd hub && npm run check && npm run e2e)   # os testes de ponta a ponta precisam do Go
+(cd connector && go vet ./... && go test -race ./...)
 ```
 
 `contracts/` tem os exemplos em JSON que os testes dos dois lados usam.
