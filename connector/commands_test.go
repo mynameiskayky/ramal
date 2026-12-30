@@ -123,7 +123,7 @@ func TestDoctor(t *testing.T) {
 		says    []string
 		neverIn string
 	}{
-		"all good":       {nil, "manual", 0, []string{`knows this connector as "laptop"`, "wait for your approval", "1 shared session(s) can be read by duet", "tasks from claude-code start without asking you"}, "FAIL"},
+		"all good":       {nil, "manual", 0, []string{`knows this connector as "laptop"`, "wait for your approval", "1 shared session(s) can be read by duet", "accepts tasks from claude-code"}, "FAIL"},
 		"smart approval": {nil, "smart", 0, []string{`approvals.mode is "smart"`, "hermes -p dev config set approvals.mode manual"}, "FAIL"},
 		"wrong key": {func(t *testing.T, _ *fakeHermes, _ *fakeHub, _ *Config) {
 			t.Setenv("RAMAL_HERMES_DEV_KEY", "wrong-key-99")

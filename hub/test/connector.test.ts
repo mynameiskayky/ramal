@@ -26,8 +26,10 @@ function start(timing = {}) {
     me: hub.agents.add({ id: 'claude-code', description: 'Me', capabilities: ['receive_tasks'] }),
     dev: hub.agents.add({ id: 'dev', description: 'Dev', capabilities: ['receive_tasks', 'share_sessions'] }, 'laptop'),
   };
-  hub.agents.allow('claude-code', 'dev');
-  hub.agents.allow('dev', 'claude-code');
+  for (const [from, to] of [['claude-code', 'dev'], ['dev', 'claude-code']] as const) {
+    hub.agents.allow(from, to);
+    hub.agents.setTrust(from, to, true); // approval has its own tests
+  }
 }
 
 beforeEach(() => start());
@@ -202,7 +204,7 @@ test('a connector only touches its own agents', async () => {
 test('a task goes to the connector until it holds it, and comes back if it stops', async () => {
   const task = send();
   const job = { task_id: task.id, agent_id: 'dev', from: 'claude-code', text: 'Fix it' };
-  assert.deepEqual((await poll()).body.tasks, [{ ...job, status: 'pending', accepted_at: null }]);
+  assert.deepEqual((await poll()).body.tasks, [{ ...job, status: 'pending', accepted_at: null, approved: false }]);
   assert.deepEqual((await poll([task.id])).body.tasks, []);
   assert.deepEqual((await move(task.id, 'accept')).body, { task_id: task.id, status: 'in_progress' });
   assert.deepEqual((await poll([task.id])).body.tasks, []);
@@ -369,6 +371,7 @@ test('a result nobody read stays in the inbox after a day', async () => {
   hub.agents.add({ id: 'claude-code', description: 'Me', capabilities: [] });
   hub.agents.add({ id: 'dev', description: 'Dev', capabilities: ['receive_tasks'] });
   hub.agents.allow('claude-code', 'dev');
+  hub.agents.setTrust('claude-code', 'dev', true);
   const task = send();
   hub.tasks.update('dev', task.id, { action: 'accept' });
   hub.tasks.update('dev', task.id, { action: 'done', text: 'ok' });

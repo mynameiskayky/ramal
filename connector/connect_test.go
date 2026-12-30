@@ -24,9 +24,10 @@ func TestContractExamples(t *testing.T) {
 				Contract int `json:"contract"`
 			}{}
 		}, func() any { return &helloReply{} }},
-		"poll":   {func() any { return &pollCall{} }, func() any { return &pollReply{} }},
-		"answer": {func() any { return &answerCall{} }, func() any { return &answerReply{} }},
-		"task":   {func() any { return &taskCall{} }, func() any { return &taskReply{} }},
+		"poll":     {func() any { return &pollCall{} }, func() any { return &pollReply{} }},
+		"answer":   {func() any { return &answerCall{} }, func() any { return &answerReply{} }},
+		"task":     {func() any { return &taskCall{} }, func() any { return &taskReply{} }},
+		"approval": {func() any { return &approvalCall{} }, func() any { return &approvalReply{} }},
 		"wait": {func() any {
 			return &struct {
 				Contract int `json:"contract"`
@@ -197,7 +198,7 @@ func TestAConnectorThatStopsPicksUpTheSameRun(t *testing.T) {
 	stop()
 	waitMoves(t, h, "accept")
 	h.set(func() {
-		at := time.Now().Add(-time.Hour)
+		at := time.Now().Add(-30 * time.Minute)
 		h.tasks["t1"].AcceptedAt = &at
 	})
 	f.set(func() { finished = true })
@@ -210,7 +211,7 @@ func TestAConnectorThatStopsPicksUpTheSameRun(t *testing.T) {
 
 func TestAnOldTaskIsNeverRepeated(t *testing.T) {
 	f, h := newFakeHermes(t), newFakeHub(t)
-	at := time.Now().Add(-resumeWindow - time.Minute)
+	at := time.Now().Add(-taskDeadline - time.Minute)
 	item := pendingTask("t1")
 	item.Status, item.AcceptedAt = "in_progress", &at
 	h.tasks["t1"] = item

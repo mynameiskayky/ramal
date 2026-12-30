@@ -79,6 +79,17 @@ export class Agents {
     this.#sql.run('INSERT OR IGNORE INTO links (from_agent, to_agent) VALUES (?, ?)', from, to);
   }
 
+  /** Tasks of a trusted pair skip the approval. False when `from` cannot reach `to`. */
+  setTrust(from: string, to: string, trusted: boolean): boolean {
+    const query = 'UPDATE links SET trusted = ? WHERE from_agent = ? AND to_agent = ? RETURNING from_agent';
+    return this.#sql.run(query, trusted ? 1 : 0, from, to).length > 0;
+  }
+
+  trusts(from: string, to: string): boolean {
+    const query = 'SELECT 1 FROM links WHERE from_agent = ? AND to_agent = ? AND trusted = 1';
+    return this.#sql.run(query, from, to).length > 0;
+  }
+
   /** Returns false when there was nothing to take back. */
   deny(from: string, to: string): boolean {
     const query = 'DELETE FROM links WHERE from_agent = ? AND to_agent = ? RETURNING from_agent';

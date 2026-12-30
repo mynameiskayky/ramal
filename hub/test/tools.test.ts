@@ -41,6 +41,8 @@ beforeEach(async () => {
   agents.allow('dev', 'reviewer');
   agents.allow('reviewer', 'dev');
   agents.allow('dev', 'broken');
+  agents.setTrust('dev', 'reviewer', true); // approval has its own tests
+  agents.setTrust('reviewer', 'dev', true);
   const sources = new Map<string, SessionSource>([
     ['reviewer', new FixtureSource(reviewerSessions as FixtureSession[])],
     ['broken', broken],
@@ -52,7 +54,7 @@ beforeEach(async () => {
   };
   const connect = async (id: string) => {
     const server = new McpServer({ name: 'ramal', version: '0.0.0' });
-    registerTools(server, services, id);
+    registerTools(server, services, id, 'http://127.0.0.1:8787/');
     const client = new Client({ name: id, version: '0.0.0' });
     const [a, b] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(a), client.connect(b)]);

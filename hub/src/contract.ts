@@ -62,6 +62,16 @@ export const requests = {
     action: z.enum(['accept', 'done', 'fail']),
     text: z.string().max(20_000).optional(),
   }),
+  /** A command the agent stopped at. The call stays open until the owner answers, and is repeated until then. */
+  approval: z.strictObject({
+    contract,
+    instance,
+    task_id: id,
+    prompt_id: id,
+    command: z.string().min(1).max(20_000),
+    description: z.string().max(1_000),
+    expires_at: time.nullable(),
+  }),
   wait: z.strictObject({ contract }),
 };
 
@@ -85,11 +95,14 @@ export const responses = {
         text: z.string(),
         status: z.enum(['pending', 'in_progress']),
         accepted_at: time.nullable(),
+        /** true: the owner read this very text and approved it. false: the pair is trusted. */
+        approved: z.boolean(),
       }),
     ),
   }),
   answer: z.strictObject({ accepted: z.boolean() }),
-  task: z.strictObject({ task_id: id, status: z.enum(['pending', 'in_progress', 'done', 'failed']) }),
+  task: z.strictObject({ task_id: id, status: z.enum(['in_progress', 'done', 'failed']) }),
+  approval: z.strictObject({ choice: z.enum(['once', 'deny']).nullable() }),
   wait: z.strictObject({ to_do: z.number(), results: z.number() }),
   error: z.strictObject({ error: z.strictObject({ code: z.string(), message: z.string() }) }),
 };

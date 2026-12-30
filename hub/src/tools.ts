@@ -75,7 +75,7 @@ function toToolError(tool: string, error: unknown) {
 }
 
 /** Registers the 7 tools for one already authenticated agent. */
-export function registerTools(server: McpServer, services: HubServices, me: string): void {
+export function registerTools(server: McpServer, services: HubServices, me: string, page: string): void {
   const { agents, tasks, sessions } = services;
 
   function add<In extends z.ZodObject, Out extends z.ZodObject>(
@@ -175,7 +175,7 @@ export function registerTools(server: McpServer, services: HubServices, me: stri
     {
       title: 'Send a task to another agent',
       description:
-        'Ask another agent to do something. Returns a task id immediately, not the answer; get the answer later with ramal_get_task. Include all the context needed: the other agent cannot see this conversation. When you are answering or continuing a task, pass its id in reply_to. If a call times out, repeat it with the same idempotency_key.',
+        'Ask another agent to do something. Returns a task id immediately, not the answer; get the answer later with ramal_get_task. Include all the context needed: the other agent cannot see this conversation. When you are answering or continuing a task, pass its id in reply_to. If a call times out, repeat it with the same idempotency_key. When the status is awaiting_approval, your user has to approve the task first: give them the approve_at link and do not wait for the result.',
       input: z.strictObject({
         to: agentId,
         text: text.describe('What to do, with all the context needed'),
@@ -191,12 +191,13 @@ export function registerTools(server: McpServer, services: HubServices, me: stri
         task_id: z.string(),
         status,
         duplicate: z.boolean().describe('true when this task already existed and nothing new was created'),
+        approve_at: z.string().nullable().describe('Where your user approves this task. null when it does not wait for approval.'),
       }),
       writes: true,
     },
     (input) => {
       const { task, duplicate } = tasks.send(me, input);
-      return { task_id: task.id, status: task.status, duplicate };
+      return { task_id: task.id, status: task.status, duplicate, approve_at: task.status === 'awaiting_approval' ? page : null };
     },
   );
 

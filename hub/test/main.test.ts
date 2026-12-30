@@ -46,6 +46,7 @@ test('the hub keeps its tasks across a restart and stops cleanly with a call ope
     agents.add({ id: 'me', description: 'x', capabilities: [] });
     agents.add({ id: 'dev', description: 'x', capabilities: ['receive_tasks'] }, 'laptop');
     agents.allow('me', 'dev');
+    agents.setTrust('me', 'dev', true);
 
     const first = await start(path);
     const open = first.poll(token);

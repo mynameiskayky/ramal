@@ -26,6 +26,7 @@ beforeEach(() => {
     ['dev', 'mute'],
   ] as const) {
     agents.allow(from, to);
+    agents.setTrust(from, to, true); // approval has its own tests
   }
   tasks = new Tasks(sql, agents, () => now);
 });

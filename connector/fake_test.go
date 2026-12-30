@@ -32,6 +32,10 @@ type fakeHermes struct {
 	status func(id string) (int, object)
 	// refuse, when set, answers POST /v1/runs instead.
 	refuse func() (int, object)
+	// controls records what was posted to a run: "run_1 approval p1 once", "run_1 stop".
+	controls []string
+	// control, when set, answers those posts instead of accepting them.
+	control func() (int, object)
 }
 
 func newFakeHermes(t *testing.T) *fakeHermes {
@@ -46,6 +50,8 @@ func newFakeHermes(t *testing.T) *fakeHermes {
 	mux.HandleFunc("GET /p/dev/api/sessions/{id}/messages", f.page)
 	mux.HandleFunc("POST /p/dev/v1/runs", f.start)
 	mux.HandleFunc("GET /p/dev/v1/runs/{id}", f.run)
+	mux.HandleFunc("POST /p/dev/v1/runs/{id}/approval", f.approve)
+	mux.HandleFunc("POST /p/dev/v1/runs/{id}/stop", f.stop)
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+testKey {
 			reply(w, 401, object{"error": object{"code": "gateway_auth_failed"}})
@@ -164,6 +170,36 @@ func (f *fakeHermes) run(w http.ResponseWriter, r *http.Request) {
 	reply(w, status, body)
 }
 
+func (f *fakeHermes) approve(w http.ResponseWriter, r *http.Request) {
+	var body object
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	if len(body) != 3 || body["execution_generation"] != 1.0 { // like Hermes, which refuses any other field
+		reply(w, 400, object{"error": object{"code": "invalid_params"}})
+		return
+	}
+	f.record(w, fmt.Sprintf("%s approval %v %v", r.PathValue("id"), body["request_id"], body["choice"]))
+}
+
+func (f *fakeHermes) stop(w http.ResponseWriter, r *http.Request) {
+	f.record(w, r.PathValue("id")+" stop")
+}
+
+func (f *fakeHermes) record(w http.ResponseWriter, what string) {
+	if f.control != nil {
+		status, body := f.control()
+		reply(w, status, body)
+		return
+	}
+	f.controls = append(f.controls, what)
+	reply(w, 200, object{})
+}
+
+func (f *fakeHermes) controlsSoFar() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return strings.Join(f.controls, ", ")
+}
+
 func (f *fakeHermes) set(change func()) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -189,6 +225,8 @@ type fakeHub struct {
 	news      []waitReply
 	mostHeld  int
 	noResults bool // refuses every "done"
+	asked     []approvalCall
+	choices   map[string]string // prompt id -> the owner's answer
 }
 
 func newFakeHub(t *testing.T) *fakeHub {
@@ -234,6 +272,15 @@ func (h *fakeHub) serve(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&call)
 		h.answers <- call
 		reply(w, 200, object{"accepted": true})
+	case "/connector/approval":
+		var call approvalCall
+		_ = json.NewDecoder(r.Body).Decode(&call)
+		h.asked = append(h.asked, call)
+		answer := approvalReply{}
+		if choice, ok := h.choices[call.PromptID]; ok {
+			answer.Choice = &choice
+		}
+		_ = json.NewEncoder(w).Encode(answer)
 	case "/connector/task":
 		var call taskCall
 		_ = json.NewDecoder(r.Body).Decode(&call)

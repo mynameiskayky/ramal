@@ -9,7 +9,9 @@ export interface Sql {
   transaction<T>(fn: () => T): T;
 }
 
-const SCHEMA = `
+/** Each step runs once per file, in order. Never edit one that was released: add another. */
+const MIGRATIONS = [
+  `
 CREATE TABLE IF NOT EXISTS connectors (
   id TEXT PRIMARY KEY,
   token_hash TEXT UNIQUE
@@ -57,14 +59,31 @@ CREATE TABLE IF NOT EXISTS task_keys (
 CREATE INDEX IF NOT EXISTS tasks_received ON tasks (to_agent, status, created_at);
 CREATE INDEX IF NOT EXISTS tasks_conversation ON tasks (conversation_id);
 CREATE INDEX IF NOT EXISTS tasks_sent ON tasks (from_agent, status, updated_at);
-`;
+`,
+  // Approval. What had not started yet asks for it too.
+  `
+ALTER TABLE links ADD COLUMN trusted INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN approved_at INTEGER;
+ALTER TABLE tasks ADD COLUMN approved_by TEXT; -- 'owner', or 'trust' when the pair skips approval
+ALTER TABLE tasks ADD COLUMN erased_at INTEGER;
+UPDATE tasks SET approved_at = created_at, approved_by = 'trust' WHERE status <> 'pending';
+UPDATE tasks SET status = 'awaiting_approval', receiver_notified = 0 WHERE status = 'pending';
+
+CREATE TABLE owner_secrets (
+  hash TEXT PRIMARY KEY,
+  kind TEXT NOT NULL, -- 'code' or 'session'
+  expires_at INTEGER NOT NULL
+) STRICT;
+`,
+];
 
 export function openSqlite(path: string): Sql {
   // The hub and the admin command open the same file, so each waits for the other's lock.
   const db = new DatabaseSync(path, { timeout: 5_000 });
   db.exec('PRAGMA journal_mode = WAL');
-  db.exec(SCHEMA);
-  return {
+  // Deleted text is overwritten with zeros, not only forgotten.
+  db.exec('PRAGMA secure_delete = ON');
+  const sql: Sql = {
     run: (query, ...params) => db.prepare(query).all(...params).map((row) => ({ ...row }) as Row),
     transaction: (fn) => {
       db.exec('BEGIN IMMEDIATE');
@@ -78,4 +97,11 @@ export function openSqlite(path: string): Sql {
       }
     },
   };
+  sql.transaction(() => {
+    const done = Number(sql.run('PRAGMA user_version')[0]!.user_version);
+    if (done > MIGRATIONS.length) throw new Error('this database was made by a newer Ramal. Update the hub.');
+    for (const step of MIGRATIONS.slice(done)) db.exec(step);
+    db.exec(`PRAGMA user_version = ${MIGRATIONS.length}`);
+  });
+  return sql;
 }

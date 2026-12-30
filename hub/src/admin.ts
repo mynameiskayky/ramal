@@ -4,6 +4,7 @@ import { Agents, type Capability } from './agents.ts';
 import { Connectors } from './connectors.ts';
 import { openSqlite, type Sql } from './db.ts';
 import { HubError } from './errors.ts';
+import { Owner } from './owner.ts';
 import { Tasks } from './tasks.ts';
 
 const USAGE = `Usage: npm run -s admin -- <command>
@@ -19,6 +20,9 @@ const USAGE = `Usage: npm run -s admin -- <command>
 
   allow <from> <to> [--both]   let one agent see and reach another
   deny <from> <to> [--both]    take that back and cancel its waiting tasks
+  trust <from> <to> [--both]   its new tasks start without your approval
+  untrust <from> <to> [--both] new tasks wait for your approval again
+  login                        print a code to open the approval page
   list                         show agents, connectors and who reaches whom
 
 The database is the file in RAMAL_DB, or ramal.sqlite in this folder.`;
@@ -59,6 +63,19 @@ function run(sql: Sql, argv: string[]): string {
   if (extra.length) throw usage;
 
   if (first === 'list' && !second) return list(sql, agents, connectors);
+
+  if (first === 'login' && !second) return new Owner(sql).newCode();
+
+  if ((first === 'trust' || first === 'untrust') && second && third) {
+    const pairs = values.both ? [[second, third], [third, second]] : [[second, third]];
+    return sql.transaction(() => {
+      for (const [from, to] of pairs) {
+        if (agents.setTrust(from!, to!, first === 'trust')) continue;
+        throw new HubError('invalid_input', `"${from}" cannot reach "${to}", so nothing changed. First: allow ${from} ${to}`);
+      }
+      return '';
+    });
+  }
 
   if ((first === 'allow' || first === 'deny') && second && third) {
     const pairs = values.both ? [[second, third], [third, second]] : [[second, third]];
@@ -121,8 +138,8 @@ function list(sql: Sql, agents: Agents, connectors: Connectors): string {
   }
   lines.push('', 'Connectors', ...connectors.all().map((id) => `  ${id}`));
   lines.push('', 'Who reaches whom');
-  for (const { from_agent, to_agent } of sql.run('SELECT * FROM links ORDER BY from_agent, to_agent')) {
-    lines.push(`  ${from_agent} -> ${to_agent}`);
+  for (const { from_agent, to_agent, trusted } of sql.run('SELECT * FROM links ORDER BY from_agent, to_agent')) {
+    lines.push(`  ${from_agent} -> ${to_agent}  ${trusted ? '(trusted: no approval)' : '(each task waits for your approval)'}`);
   }
   return lines.join('\n');
 }

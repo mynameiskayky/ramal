@@ -64,6 +64,8 @@ type task struct {
 	Text       string     `json:"text"`
 	Status     string     `json:"status"`
 	AcceptedAt *time.Time `json:"accepted_at"`
+	// Approved means the owner read this very text. False means the hub trusts the pair.
+	Approved bool `json:"approved"`
 }
 
 type answerCall struct {
@@ -88,6 +90,21 @@ type taskCall struct {
 type taskReply struct {
 	TaskID string `json:"task_id"`
 	Status string `json:"status"`
+}
+
+// approvalCall asks the owner about one command. It is repeated until there is a choice.
+type approvalCall struct {
+	Contract    int     `json:"contract"`
+	Instance    string  `json:"instance"`
+	TaskID      string  `json:"task_id"`
+	PromptID    string  `json:"prompt_id"`
+	Command     string  `json:"command"`
+	Description string  `json:"description"`
+	ExpiresAt   *string `json:"expires_at"`
+}
+
+type approvalReply struct {
+	Choice *string `json:"choice"`
 }
 
 type waitReply struct {
@@ -204,6 +221,12 @@ func (h *hubClient) answer(ctx context.Context, call answerCall) (reply answerRe
 
 func (h *hubClient) moveTask(ctx context.Context, id, action, text string) (reply taskReply, err error) {
 	err = h.call(ctx, "/connector/task", taskCall{contract, h.computer, id, action, text}, &reply)
+	return reply, err
+}
+
+func (h *hubClient) askOwner(ctx context.Context, call approvalCall) (reply approvalReply, err error) {
+	call.Contract, call.Instance = contract, h.computer
+	err = h.call(ctx, "/connector/approval", call, &reply)
 	return reply, err
 }
 

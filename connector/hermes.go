@@ -406,10 +406,21 @@ func contentText(content json.RawMessage) string {
 func offline(err error) error { return fmt.Errorf("%w: %w", errOffline, err) }
 
 type hermesRun struct {
-	RunID  string `json:"run_id"`
-	Status string `json:"status"`
-	Output string `json:"output"`
-	Error  string `json:"error"`
+	RunID    string         `json:"run_id"`
+	Status   string         `json:"status"`
+	Output   string         `json:"output"`
+	Error    string         `json:"error"`
+	Controls []hermesPrompt `json:"pending_controls"`
+}
+
+// hermesPrompt is a question Hermes stopped at. Only the kind "approval" is a command to allow.
+type hermesPrompt struct {
+	Kind        string  `json:"kind"`
+	PromptID    string  `json:"prompt_id"`
+	Generation  int     `json:"execution_generation"`
+	Command     string  `json:"command"`
+	Description string  `json:"description"`
+	DeadlineAt  float64 `json:"deadline_at"`
 }
 
 // startRun is safe to repeat: the same key never starts a second run.
@@ -428,4 +439,19 @@ func (h *hermes) getRun(ctx context.Context, id string) (*hermesRun, error) {
 		return nil, err
 	}
 	return &run, nil
+}
+
+// answerPrompt sends "once" or "deny", never one of the choices that would also cover later commands.
+func (h *hermes) answerPrompt(ctx context.Context, runID string, prompt hermesPrompt, choice string) error {
+	if choice != "once" {
+		choice = "deny"
+	}
+	body := map[string]any{"request_id": prompt.PromptID, "execution_generation": prompt.Generation, "choice": choice}
+	var reply struct{}
+	return h.call(ctx, http.MethodPost, "/v1/runs/"+url.PathEscape(runID)+"/approval", nil, body, &reply)
+}
+
+func (h *hermes) stopRun(ctx context.Context, runID string) error {
+	var reply struct{}
+	return h.call(ctx, http.MethodPost, "/v1/runs/"+url.PathEscape(runID)+"/stop", nil, map[string]any{}, &reply)
 }

@@ -28,8 +28,10 @@ export async function startDemoHub(port: number): Promise<DemoHub> {
     dev: add('dev', 'Writes code for the Acme Notes app'),
     reviewer: add('reviewer', 'Investigates bugs and reviews code for the Acme Notes app'),
   };
-  hub.agents.allow('dev', 'reviewer');
-  hub.agents.allow('reviewer', 'dev');
+  for (const [from, to] of [['dev', 'reviewer'], ['reviewer', 'dev']] as const) {
+    hub.agents.allow(from, to);
+    hub.agents.setTrust(from, to, true);
+  }
 
   const { url, close } = await listen(hub, port);
   return { hub, tokens, url: `${url}/mcp`, close };

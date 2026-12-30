@@ -1,6 +1,7 @@
 import type * as z from 'zod/v4';
 import type { Agents } from './agents.ts';
 import type { Bell } from './bell.ts';
+import type { Commands } from './commands.ts';
 import type { Connectors } from './connectors.ts';
 import { CONTRACT, requests, responses } from './contract.ts';
 import { HubError } from './errors.ts';
@@ -14,6 +15,7 @@ interface ApiServices {
   connectors: Connectors;
   tasks: Tasks;
   relay: Relay;
+  commands: Commands;
   bell: Bell;
   /** How long a call with nothing to say stays open. */
   pollMs: number;
@@ -35,7 +37,7 @@ class HttpError extends Error {
  * It is not MCP: these callers are programs, not models. Returns null for any other path.
  */
 export function createConnectorApi(services: ApiServices) {
-  const { agents, connectors, tasks, relay, bell, pollMs } = services;
+  const { agents, connectors, tasks, relay, commands, bell, pollMs } = services;
 
   const asConnector = (token: string) => connectors.authenticate(token);
   const asAgent = (token: string) => agents.authenticate(token)?.id ?? null;
@@ -107,7 +109,21 @@ export function createConnectorApi(services: ApiServices) {
       '/connector/task',
       route('task', asConnector, (connector, { instance, task_id, action, text }) => {
         const { id, status } = tasks.updateAsConnector(connector, instance, task_id, { action, text });
-        return { task_id: id, status };
+        return { task_id: id, status: status as 'in_progress' | 'done' | 'failed' };
+      }),
+    ],
+    [
+      '/connector/approval',
+      route('approval', asConnector, async (connector, body, { signal, requireAccess }) => {
+        const task = tasks.heldBy(connector, body.instance, body.task_id);
+        const question = commands.open(task, body);
+        const look = () => {
+          requireAccess();
+          tasks.heldBy(connector, body.instance, body.task_id);
+          return question.choice ?? undefined;
+        };
+        const choice = await commands.asking(question, signal, () => bell.until(look, pollMs, signal));
+        return { choice: choice ?? null };
       }),
     ],
     [
@@ -146,6 +162,7 @@ const toJob = (task: Task) => ({
   text: task.text,
   status: task.status as 'pending' | 'in_progress',
   accepted_at: task.accepted_at === null ? null : new Date(task.accepted_at).toISOString(),
+  approved: task.approved_by === 'owner',
 });
 
 /** Says which side is old, so nobody has to guess what a schema error means. */

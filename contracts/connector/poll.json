@@ -38,7 +38,8 @@
         "from": "claude-code",
         "text": "Fix the login loop (ACME-482).",
         "status": "pending",
-        "accepted_at": null
+        "accepted_at": null,
+        "approved": true
       },
       {
         "task_id": "0b6f3c1e-8a55-4c0e-9f0b-2f6a51f1a003",
@@ -46,7 +47,8 @@
         "from": "claude-code",
         "text": "Run the tests.",
         "status": "in_progress",
-        "accepted_at": "2026-12-29T10:50:00.000Z"
+        "accepted_at": "2026-12-29T10:50:00.000Z",
+        "approved": false
       }
     ]
   }

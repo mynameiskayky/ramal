@@ -10,6 +10,7 @@ export type ErrorCode =
   | 'invalid_input'
   | 'idempotency_conflict'
   | 'hop_limit'
+  | 'rate_limited'
   | 'invalid_cursor';
 
 /** An expected failure. The message is safe to show to an agent: what happened, then what to do. */

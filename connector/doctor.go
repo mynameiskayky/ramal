@@ -126,7 +126,7 @@ func describeAccess(r *report, id string, agent Agent) {
 	if len(agent.TasksFrom) == 0 {
 		r.ok("%s: accepts no tasks", id)
 	} else {
-		r.warn("%s: tasks from %s start without asking you", id, strings.Join(agent.TasksFrom, ", "))
+		r.ok("%s: accepts tasks from %s. Each one waits for your approval, unless the hub trusts the pair", id, strings.Join(agent.TasksFrom, ", "))
 	}
 	switch {
 	case len(agent.SessionsTo) == 0 || len(agent.SharedSessions) == 0:

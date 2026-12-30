@@ -16,8 +16,10 @@ beforeEach(() => {
   hub = createHub({ sql, sources: new Map() });
   const add = (id: string) => hub.agents.add({ id, description: id, capabilities: ['receive_tasks'] });
   tokens = { dev: add('dev'), reviewer: add('reviewer') };
-  hub.agents.allow('dev', 'reviewer');
-  hub.agents.allow('reviewer', 'dev');
+  for (const [from, to] of [['dev', 'reviewer'], ['reviewer', 'dev']] as const) {
+    hub.agents.allow(from, to);
+    hub.agents.setTrust(from, to, true); // approval has its own tests
+  }
   clients = [];
 });
 

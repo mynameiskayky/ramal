@@ -3,7 +3,7 @@ import type { Agents } from './agents.ts';
 import type { Row, Sql } from './db.ts';
 import { HubError } from './errors.ts';
 
-export const TASK_STATUSES = ['pending', 'in_progress', 'done', 'failed'] as const;
+export const TASK_STATUSES = ['awaiting_approval', 'pending', 'in_progress', 'done', 'failed'] as const;
 export type TaskStatus = (typeof TASK_STATUSES)[number];
 
 export interface Task {
@@ -19,6 +19,12 @@ export interface Task {
   created_at: number;
   updated_at: number;
   accepted_at: number | null;
+  /** Until it has a value, only the sender and the owner know this task exists. */
+  approved_at: number | null;
+  /** 'owner', or 'trust' when the pair skips approval. */
+  approved_by: string | null;
+  /** When the hub deleted the text and the result. */
+  erased_at: number | null;
 }
 
 export interface SendInput {
@@ -40,8 +46,18 @@ export interface UpdateInput {
   text?: string | undefined;
 }
 
+const MINUTE_MS = 60 * 1000;
+const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
+
 const MAX_TASKS_PER_CONVERSATION = 6;
-const RESULTS_WINDOW_MS = 24 * 60 * 60 * 1000;
+const MAX_TASKS_PER_HOUR = 20;
+/** How long a task may wait to be approved and accepted, and then how long it may take. */
+const START_WITHIN_MS = 7 * DAY_MS;
+const FINISH_WITHIN_MS = 60 * MINUTE_MS;
+/** How long text and result are kept after the end. */
+const KEEP_MS = DAY_MS;
+const ERASED = '[deleted: the hub keeps the text of a task for 24 hours after it ends]';
 
 function toTask(row: Row): Task {
   return {
@@ -57,6 +73,9 @@ function toTask(row: Row): Task {
     created_at: Number(row.created_at),
     updated_at: Number(row.updated_at),
     accepted_at: row.accepted_at as number | null,
+    approved_at: row.approved_at as number | null,
+    approved_by: row.approved_by as string | null,
+    erased_at: row.erased_at as number | null,
   };
 }
 
@@ -119,7 +138,7 @@ export class Tasks {
       `SELECT * FROM tasks WHERE from_agent = ? AND status IN ('done', 'failed') AND (updated_at >= ? OR sender_notified < 2)
        ORDER BY updated_at DESC, rowid DESC LIMIT ?`,
       agent,
-      this.#now() - RESULTS_WINDOW_MS,
+      this.#now() - KEEP_MS,
       limit + 1,
     );
     const shown = { to_do: to_do.slice(0, limit).map(toTask), results: results.slice(0, limit).map(toTask) };
@@ -182,6 +201,85 @@ export class Tasks {
     return this.#update(task, input, 'agent');
   }
 
+  /** For the owner: what waits for a decision, oldest first. */
+  awaitingApproval(): Task[] {
+    return this.#sql
+      .run("SELECT * FROM tasks WHERE status = 'awaiting_approval' ORDER BY created_at, rowid")
+      .map(toTask);
+  }
+
+  /** For the owner: the latest tasks that already have a decision. */
+  recent(limit: number): Task[] {
+    return this.#sql
+      .run("SELECT * FROM tasks WHERE status <> 'awaiting_approval' ORDER BY updated_at DESC, rowid DESC LIMIT ?", limit)
+      .map(toTask);
+  }
+
+  /** The owner's answer. False when the task no longer waits for one. */
+  decide(id: string, approved: boolean): boolean {
+    const now = this.#now();
+    const changed = approved
+      ? this.#sql.run(
+          `UPDATE tasks SET status = 'pending', approved_at = ?, approved_by = 'owner', updated_at = ?
+           WHERE id = ? AND status = 'awaiting_approval' RETURNING id`,
+          now,
+          now,
+          id,
+        )
+      : this.#sql.run(
+          `UPDATE tasks SET status = 'failed', updated_at = ?,
+             result = 'denied: your user read this task and did not approve it. Nothing was done. Do not send it again unless your user asks you to.'
+           WHERE id = ? AND status = 'awaiting_approval' RETURNING id`,
+          now,
+          id,
+        );
+    if (changed.length) this.#changed();
+    return changed.length > 0;
+  }
+
+  /** The connector's view of one task it is working on. */
+  heldBy(connector: string, instance: string, id: string): Task {
+    const [row] = this.#sql.run(
+      "SELECT * FROM tasks WHERE id = ? AND status = 'in_progress' AND accepted_by = ?",
+      id,
+      instance,
+    );
+    if (!row || this.#agents.connectorOf(String(row.to_agent)) !== connector) throw notFound(id);
+    return toTask(row);
+  }
+
+  /** Ends what passed its time and deletes the text of what ended long ago. Runs every now and then. */
+  sweep(): void {
+    const now = this.#now();
+    const ended = [
+      ...this.#sql.run(
+        `UPDATE tasks SET status = 'failed', updated_at = ?,
+           result = 'expired: nobody ' || IIF(status = 'pending', 'accepted', 'approved') || ' this task in 7 days. Nothing was done.'
+         WHERE status IN ('awaiting_approval', 'pending') AND created_at <= ? RETURNING id`,
+        now,
+        now - START_WITHIN_MS,
+      ),
+      ...this.#sql.run(
+        `UPDATE tasks SET status = 'failed', updated_at = ?,
+           result = 'timed_out: there was no result in 60 minutes. This task may or may not have been done. It was not repeated. Check before sending it again.'
+         WHERE status = 'in_progress' AND accepted_at <= ? RETURNING id`,
+        now,
+        now - FINISH_WITHIN_MS,
+      ),
+    ];
+    const erased = this.#sql.run(
+      `UPDATE tasks SET text = ?, result = ?, erased_at = ?
+       WHERE status IN ('done', 'failed') AND erased_at IS NULL AND updated_at <= ? RETURNING id`,
+      ERASED,
+      ERASED,
+      now,
+      now - KEEP_MS,
+    );
+    // The old text also sits in the write-ahead file until it is folded into the database.
+    if (erased.length) this.#sql.run('PRAGMA wal_checkpoint(TRUNCATE)');
+    if (ended.length) this.#changed();
+  }
+
   /** For when `from` loses access: what did not start will not start. Without `to`, covers every receiver. */
   cancelWaiting(from: string, to: string | null = null): { cancelled: number; running: number } {
     const [row] = this.#sql.run(
@@ -193,7 +291,7 @@ export class Tasks {
     const cancelled = this.#sql.run(
       `UPDATE tasks SET status = 'failed', updated_at = ?,
          result = 'cancelled: the access used to send this task was taken back before it started. Nothing was done.'
-       WHERE from_agent = ? AND to_agent = COALESCE(?, to_agent) AND status = 'pending' RETURNING id`,
+       WHERE from_agent = ? AND to_agent = COALESCE(?, to_agent) AND status IN ('awaiting_approval', 'pending') RETURNING id`,
       this.#now(),
       from,
       to,
@@ -237,7 +335,8 @@ export class Tasks {
 
   #visible(viewer: string, id: string): Task {
     const task = this.#find(id);
-    if (!task || (task.from !== viewer && task.to !== viewer)) throw notFound(id);
+    const visible = task && (task.from === viewer || (task.to === viewer && task.approved_at !== null));
+    if (!visible) throw notFound(id);
     return task;
   }
 
@@ -264,8 +363,9 @@ export class Tasks {
     );
     if (!row) return undefined;
     const task = toTask(row);
-    const same =
-      task.to === input.to && task.text === input.text && task.reply_to === (input.reply_to ?? null);
+    // Once the text is gone it cannot be compared. The key alone still must not create a second task.
+    const sameText = task.erased_at !== null || task.text === input.text;
+    const same = task.to === input.to && sameText && task.reply_to === (input.reply_to ?? null);
     if (!same) {
       throw new HubError(
         'idempotency_conflict',
@@ -279,7 +379,7 @@ export class Tasks {
   #findOpenCopy(from: string, input: SendInput): Task | undefined {
     const [row] = this.#sql.run(
       `SELECT * FROM tasks WHERE from_agent = ? AND to_agent = ? AND text = ? AND reply_to IS ?
-       AND status IN ('pending', 'in_progress') LIMIT 1`,
+       AND status IN ('awaiting_approval', 'pending', 'in_progress') LIMIT 1`,
       from,
       input.to,
       input.text,
@@ -292,13 +392,18 @@ export class Tasks {
     const id = randomUUID();
     const { conversation, hop } = this.#place(from, input, id);
     const now = this.#now();
+    this.#requireRoom(from, input.to, now);
+    const trusted = this.#agents.trusts(from, input.to);
     const [row] = this.#sql.run(
-      `INSERT INTO tasks (id, from_agent, to_agent, text, status, reply_to, conversation_id, hop, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?) RETURNING *`,
+      `INSERT INTO tasks (id, from_agent, to_agent, text, status, approved_at, approved_by, reply_to, conversation_id, hop, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
       id,
       from,
       input.to,
       input.text,
+      trusted ? 'pending' : 'awaiting_approval',
+      trusted ? now : null,
+      trusted ? 'trust' : null,
       input.reply_to ?? null,
       conversation,
       hop,
@@ -306,6 +411,21 @@ export class Tasks {
       now,
     );
     return toTask(row!);
+  }
+
+  /** Two agents that keep opening new conversations are a loop too. */
+  #requireRoom(from: string, to: string, now: number): void {
+    const [row] = this.#sql.run(
+      'SELECT COUNT(*) AS total FROM tasks WHERE from_agent = ? AND to_agent = ? AND created_at > ?',
+      from,
+      to,
+      now - HOUR_MS,
+    );
+    if (Number(row!.total) < MAX_TASKS_PER_HOUR) return;
+    throw new HubError(
+      'rate_limited',
+      `you already sent ${MAX_TASKS_PER_HOUR} tasks to "${to}" in the last hour. Nothing was sent. Stop and tell your user.`,
+    );
   }
 
   /** A task without reply_to opens a conversation; with it, it joins one, up to the limit. */

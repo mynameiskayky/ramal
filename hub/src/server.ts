@@ -11,9 +11,12 @@ import {
 } from '@modelcontextprotocol/server';
 import { Agents } from './agents.ts';
 import { Bell } from './bell.ts';
+import { Commands } from './commands.ts';
 import { createConnectorApi } from './connector-api.ts';
 import { Connectors } from './connectors.ts';
 import type { Sql } from './db.ts';
+import { Owner } from './owner.ts';
+import { createPage } from './page.ts';
 import { Relay, type RelayTiming } from './relay.ts';
 import { Sessions, type SessionSource } from './sessions.ts';
 import { Tasks } from './tasks.ts';
@@ -22,6 +25,7 @@ import manifest from '../package.json' with { type: 'json' };
 
 export interface Hub extends HubServices {
   connectors: Connectors;
+  owner: Owner;
   fetch(request: Request): Promise<Response>;
   close(): Promise<void>;
 }
@@ -43,6 +47,7 @@ const TIMING: Timing = { pollMs: 25_000, answerMs: 10_000, onlineMs: 30_000 };
 
 const SCOPE = 'mcp';
 const HOUR_SECONDS = 60 * 60;
+const SWEEP_MS = 30_000;
 
 export function createHub({ sql, sources, now = Date.now, timing }: HubOptions): Hub {
   const { pollMs, ...relayTiming } = { ...TIMING, ...timing };
@@ -50,6 +55,8 @@ export function createHub({ sql, sources, now = Date.now, timing }: HubOptions):
   const agents = new Agents(sql);
   const connectors = new Connectors(sql);
   const relay = new Relay(bell, relayTiming);
+  const owner = new Owner(sql, now);
+  const commands = new Commands(now, () => bell.ring());
   const sourceOf = (agent: string) => {
     const connector = agents.connectorOf(agent);
     return sources?.get(agent) ?? (connector === null ? undefined : relay.source(connector, agent));
@@ -60,7 +67,19 @@ export function createHub({ sql, sources, now = Date.now, timing }: HubOptions):
     sessions: new Sessions(agents, sourceOf),
   };
 
-  const connectorApi = createConnectorApi({ agents, connectors, tasks: services.tasks, relay, bell, pollMs });
+  const connectorApi = createConnectorApi({ agents, connectors, tasks: services.tasks, relay, commands, bell, pollMs });
+  const page = createPage({ owner, tasks: services.tasks, commands });
+
+  const sweep = () => {
+    try {
+      services.tasks.sweep();
+    } catch (error) {
+      // Such as a database locked for too long. The next round tries again.
+      console.error(`[ramal] could not end or delete old tasks: ${error instanceof Error ? error.constructor.name : typeof error}`);
+    }
+  };
+  sweep();
+  const sweeping = setInterval(sweep, SWEEP_MS).unref();
 
   const authenticate = requireBearerAuth({
     requiredScopes: [SCOPE],
@@ -79,26 +98,28 @@ export function createHub({ sql, sources, now = Date.now, timing }: HubOptions):
   const mcp = createMcpHandler(({ authInfo }) => {
     if (!authInfo) throw new Error('request reached the MCP handler without authentication');
     const server = new McpServer({ name: 'ramal', version: manifest.version });
-    registerTools(server, services, authInfo.clientId);
+    registerTools(server, services, authInfo.clientId, String(authInfo.extra?.page));
     return server;
   });
 
   return {
     ...services,
     connectors,
+    owner,
     async fetch(request) {
       const refused =
         hostHeaderValidationResponse(request, localhostAllowedHostnames()) ??
         originValidationResponse(request, localhostAllowedOrigins());
       if (refused) return refused;
-      const answer = await connectorApi(request);
+      const answer = (await page(request)) ?? (await connectorApi(request));
       if (answer) return answer;
       if (new URL(request.url).pathname !== '/mcp') return new Response('Not found', { status: 404 });
       const authInfo = await authenticate(request);
       if (authInfo instanceof Response) return authInfo;
-      return mcp.fetch(request, { authInfo });
+      return mcp.fetch(request, { authInfo: { ...authInfo, extra: { page: new URL('/', request.url).href } } });
     },
     async close() {
+      clearInterval(sweeping);
       bell.close();
       await mcp.close();
     },

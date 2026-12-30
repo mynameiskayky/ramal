@@ -16,6 +16,7 @@ const HERMES_KEY = 'fake-hermes-key-1234';
 const SESSION_TEXT = 'Two tabs renew the token at the same time.';
 const LONG_ID = `s3-${'x'.repeat(150)}`;
 const TASK_TEXT = 'Fix the login loop (ACME-482).';
+const COMMAND = 'rm -rf ./acme-cache';
 
 let dir: string;
 let ramal: string;
@@ -27,9 +28,11 @@ let env: Record<string, string>;
 let tokens: { laptop: string; me: string };
 let logs = '';
 
-// A stand-in for Hermes: one session, and runs that end only when `finished` says so.
+// A stand-in for Hermes: one session, and runs that stop at a command until it is answered, then end when `finished` says so.
 const runs = new Map<string, { id: string; input: string }>();
 let finished = false;
+let stopped = false;
+const answers: unknown[] = [];
 
 function startHermes(): Promise<string> {
   hermes = createServer(async (request, response) => {
@@ -54,6 +57,15 @@ function startHermes(): Promise<string> {
       const key = String(request.headers['idempotency-key']);
       if (!runs.has(key)) runs.set(key, { id: `run_${runs.size + 1}`, input: JSON.parse(body).input });
       return send(202, { run_id: runs.get(key)!.id });
+    }
+    if (path.endsWith('/approval')) {
+      answers.push(JSON.parse(body));
+      stopped = false;
+      return send(200, {});
+    }
+    if (path.startsWith('/v1/runs/') && stopped) {
+      const prompt = { kind: 'approval', prompt_id: 'p1', execution_generation: 1, command: COMMAND, description: 'delete', deadline_at: Date.now() / 1000 + 300 };
+      return send(200, { status: 'waiting_for_approval', pending_controls: [prompt] });
     }
     if (path.startsWith('/v1/runs/')) {
       return send(200, finished ? { status: 'completed', output: 'Fixed.' } : { status: 'running' });
@@ -107,6 +119,18 @@ async function call(name: string, args: Record<string, unknown>) {
   }
 }
 
+/** What the owner does in the browser: open the page, read it, and press a button of the one open request. */
+async function onPage(kind: 'task' | 'command', shows: string, choice: 'approve' | 'deny'): Promise<void> {
+  const url = `http://127.0.0.1:${port}`;
+  const post = (path: string, form: Record<string, string>, cookie = '') =>
+    fetch(url + path, { method: 'POST', redirect: 'manual', headers: { origin: url, cookie }, body: new URLSearchParams(form) });
+  const cookie = (await post('/login', { code: admin('login') })).headers.get('set-cookie')!.split(';')[0]!;
+  let page = '';
+  await until(`"${shows}" on the page`, async () => (page = await (await fetch(url, { headers: { cookie } })).text()).includes(shows));
+  const id = new RegExp(`value="${kind}">\\s*<input type="hidden" name="id" value="([^"]+)"`).exec(page)![1]!;
+  assert.equal((await post('/decide', { kind, id, choice }, cookie)).status, 303);
+}
+
 before(async () => {
   dir = mkdtempSync(join(tmpdir(), 'ramal-e2e-'));
   ramal = join(dir, 'ramal');
@@ -153,8 +177,16 @@ test('read a session, but only the shared ones, page by page', async () => {
 });
 
 test('a task survives a killed connector and a restarted hub, runs once, and wakes the sender', async () => {
-  const { task_id } = await call('ramal_send_task', { to: 'dev', text: TASK_TEXT });
+  const { task_id, status, approve_at } = await call('ramal_send_task', { to: 'dev', text: TASK_TEXT });
+  assert.deepEqual([status, approve_at], ['awaiting_approval', `http://127.0.0.1:${port}/`]);
+  await sleep(500);
+  assert.equal(runs.size, 0, 'nothing starts before the owner says so');
+  stopped = true;
+  await onPage('task', TASK_TEXT, 'approve');
   await until('the run to start', () => runs.size === 1);
+  await onPage('command', COMMAND, 'approve');
+  await until('the answer to reach Hermes', () => answers.length === 1);
+  assert.deepEqual(answers, [{ request_id: 'p1', execution_generation: 1, choice: 'once' }]);
 
   connector.kill('SIGKILL');
   await once(connector, 'exit');
@@ -210,10 +242,10 @@ test('the wait ends when the program that started it closes', async () => {
 test('no session text on the hub disk, no secret or task text in the logs', () => {
   const disk = ['', '-wal'].map((suffix) => readFileSync(env.RAMAL_DB + suffix, 'latin1')).join('');
   assert.ok(disk.includes(TASK_TEXT), 'the search looks at the right file');
-  assert.ok(!disk.includes(SESSION_TEXT));
+  assert.ok(!disk.includes(SESSION_TEXT) && !disk.includes(COMMAND));
   for (const secret of [tokens.laptop, tokens.me, HERMES_KEY]) {
     assert.ok(!logs.includes(secret));
     assert.ok(!disk.includes(secret));
   }
-  assert.ok(!logs.includes(TASK_TEXT) && !logs.includes(SESSION_TEXT));
+  assert.ok(!logs.includes(TASK_TEXT) && !logs.includes(SESSION_TEXT) && !logs.includes(COMMAND));
 });
