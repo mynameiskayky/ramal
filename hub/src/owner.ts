@@ -3,7 +3,7 @@ import type { Sql } from './db.ts';
 import { hashToken } from './tokens.ts';
 
 const CODE_MS = 10 * 60 * 1000;
-export const SESSION_MS = 7 * 24 * 60 * 60 * 1000;
+const SESSION_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** No 0, 1, I or O, which are easy to mistake for one another. */
 const LETTERS = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';

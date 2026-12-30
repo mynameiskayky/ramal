@@ -101,7 +101,8 @@ test('a task goes and comes back between two real clients, both ways', async () 
   await dev('ramal_update_task', { task_id: back.task_id, action: 'accept' });
   await dev('ramal_update_task', { task_id: back.task_id, action: 'done', text: 'renew-on-401' });
   const answer = await reviewer('ramal_get_task', { task_id: back.task_id });
-  assert.deepEqual([answer.result, answer.hop, answer.conversation_id], ['renew-on-401', 2, task_id]);
+  const { conversation_id } = await dev('ramal_get_task', { task_id });
+  assert.deepEqual([answer.result, answer.hop, answer.conversation_id], ['renew-on-401', 2, conversation_id]);
 });
 
 test('two identical sends at the same time create one task', async () => {

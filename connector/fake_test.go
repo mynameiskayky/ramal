@@ -173,7 +173,7 @@ func (f *fakeHermes) run(w http.ResponseWriter, r *http.Request) {
 func (f *fakeHermes) approve(w http.ResponseWriter, r *http.Request) {
 	var body object
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	if len(body) != 3 || body["execution_generation"] != 1.0 { // like Hermes, which refuses any other field
+	if len(body) != 3 || body["execution_generation"] != 3.0 { // like Hermes, which refuses any other field
 		reply(w, 400, object{"error": object{"code": "invalid_params"}})
 		return
 	}
@@ -191,7 +191,7 @@ func (f *fakeHermes) record(w http.ResponseWriter, what string) {
 		return
 	}
 	f.controls = append(f.controls, what)
-	reply(w, 200, object{})
+	reply(w, 200, object{"status": "stopping"})
 }
 
 func (f *fakeHermes) controlsSoFar() string {
@@ -227,6 +227,7 @@ type fakeHub struct {
 	noResults bool // refuses every "done"
 	asked     []approvalCall
 	choices   map[string]string // prompt id -> the owner's answer
+	cannotAsk bool              // refuses every question for the owner
 }
 
 func newFakeHub(t *testing.T) *fakeHub {
@@ -276,6 +277,10 @@ func (h *fakeHub) serve(w http.ResponseWriter, r *http.Request) {
 		var call approvalCall
 		_ = json.NewDecoder(r.Body).Decode(&call)
 		h.asked = append(h.asked, call)
+		if h.cannotAsk {
+			reply(w, 404, object{"error": object{"code": "task_not_found", "message": "gone"}})
+			return
+		}
 		answer := approvalReply{}
 		if choice, ok := h.choices[call.PromptID]; ok {
 			answer.Choice = &choice
@@ -322,6 +327,7 @@ func newTestConnector(t *testing.T, h *fakeHub, agent Agent) *connector {
 	hub.computer = strings.Repeat("a", 32)
 	c := newConnector(hub, func() (*Config, error) { return config, nil }, log.New(io.Discard, "", 0))
 	c.minBackoff, c.maxBackoff, c.runPoll = 5*time.Millisecond, 20*time.Millisecond, 5*time.Millisecond
+	c.stopWait = 100 * time.Millisecond
 	return c
 }
 

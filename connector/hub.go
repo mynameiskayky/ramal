@@ -94,13 +94,13 @@ type taskReply struct {
 
 // approvalCall asks the owner about one command. It is repeated until there is a choice.
 type approvalCall struct {
-	Contract    int     `json:"contract"`
-	Instance    string  `json:"instance"`
-	TaskID      string  `json:"task_id"`
-	PromptID    string  `json:"prompt_id"`
-	Command     string  `json:"command"`
-	Description string  `json:"description"`
-	ExpiresAt   *string `json:"expires_at"`
+	Contract    int    `json:"contract"`
+	Instance    string `json:"instance"`
+	TaskID      string `json:"task_id"`
+	PromptID    string `json:"prompt_id"`
+	Command     string `json:"command"`
+	Description string `json:"description"`
+	ExpiresInS  *int   `json:"expires_in_s"`
 }
 
 type approvalReply struct {

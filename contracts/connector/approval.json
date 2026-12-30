@@ -6,7 +6,7 @@
     "prompt_id": "6f43a889bc2b40e2afb76de3699bdaa5",
     "command": "rm -rf ./build",
     "description": "delete in root path",
-    "expires_at": "2026-12-29T10:55:00.000Z"
+    "expires_in_s": 297
   },
   "response": {
     "choice": "once"

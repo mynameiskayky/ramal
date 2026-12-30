@@ -8,11 +8,15 @@ export interface CommandInput {
   prompt_id: string;
   command: string;
   description: string;
-  expires_at: string | null;
+  expires_in_s: number | null;
 }
 
-export interface Question extends CommandInput {
+export interface Question {
   id: string;
+  prompt_id: string;
+  command: string;
+  description: string;
+  expires_at: number | null;
   task: Task;
   choice: Choice | null;
 }
@@ -21,11 +25,14 @@ interface Held {
   question: Question;
   openCalls: number;
   lastCall: number;
+  /** The connector closed its call. The question hides, but an answer already given is kept for its return. */
+  hungUp: boolean;
 }
 
 /** The connector asks again as soon as a call ends, so a longer silence means it stopped asking. */
 const GAP_MS = 5_000;
 const FORGET_MS = 60_000;
+const MAX_PER_TASK = 20;
 
 /**
  * Commands an agent stopped at, waiting for the owner. Only in memory: the connector keeps asking,
@@ -43,7 +50,6 @@ export class Commands {
 
   /** The same question gives the same entry, so an answer lost on the way back is given again. */
   open(task: Task, input: CommandInput): Question {
-    this.#forgetOld();
     const key = `${task.id} ${input.prompt_id}`;
     const known = this.#held.get(key)?.question;
     if (known) {
@@ -51,9 +57,13 @@ export class Commands {
       if (known.command === input.command) return known;
       throw new HubError('invalid_input', 'this prompt_id was already used for another command.');
     }
-    const { prompt_id, command, description, expires_at } = input;
+    if ([...this.#held.values()].filter(({ question }) => question.task.id === task.id).length >= MAX_PER_TASK) {
+      throw new HubError('rate_limited', 'this task already has too many commands waiting.');
+    }
+    const { prompt_id, command, description, expires_in_s } = input;
+    const expires_at = expires_in_s === null ? null : this.#now() + expires_in_s * 1000;
     const question = { id: randomUUID(), task, prompt_id, command, description, expires_at, choice: null };
-    this.#held.set(key, { question, openCalls: 0, lastCall: this.#now() });
+    this.#held.set(key, { question, openCalls: 0, lastCall: this.#now(), hungUp: false });
     return question;
   }
 
@@ -61,12 +71,13 @@ export class Commands {
   async asking<T>(question: Question, signal: AbortSignal, wait: () => Promise<T>): Promise<T> {
     const held = this.#held.get(`${question.task.id} ${question.prompt_id}`)!;
     held.openCalls += 1;
+    held.hungUp = false;
     try {
       return await wait();
     } finally {
       held.openCalls -= 1;
-      // A call cut from the other side means nobody is asking any more.
-      held.lastCall = signal.aborted ? -Infinity : this.#now();
+      held.lastCall = this.#now();
+      held.hungUp = signal.aborted;
     }
   }
 
@@ -83,14 +94,15 @@ export class Commands {
     return true;
   }
 
-  #isWaiting({ question, openCalls, lastCall }: Held): boolean {
+  #isWaiting({ question, openCalls, lastCall, hungUp }: Held): boolean {
     const now = this.#now();
-    const asked = openCalls > 0 || now - lastCall < GAP_MS;
-    const inTime = question.expires_at === null || Date.parse(question.expires_at) > now;
+    const asked = openCalls > 0 || (!hungUp && now - lastCall < GAP_MS);
+    const inTime = question.expires_at === null || question.expires_at > now;
     return asked && inTime && question.choice === null;
   }
 
-  #forgetOld(): void {
+  /** Runs every now and then, so no command outlives its task for long. */
+  sweep(): void {
     for (const [key, { openCalls, lastCall }] of this.#held) {
       if (openCalls === 0 && this.#now() - lastCall > FORGET_MS) this.#held.delete(key);
     }

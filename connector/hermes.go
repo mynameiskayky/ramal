@@ -43,7 +43,7 @@ type hermes struct {
 func newHermes(agent Agent, key string) *hermes {
 	base := strings.TrimSuffix(agent.Hermes, "/") + "/p/" + agent.Profile
 	// No proxy: this never leaves the computer.
-	return &hermes{base, key, agent, &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{}, CheckRedirect: noRedirect}}
+	return &hermes{base, key, agent, &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{IdleConnTimeout: 30 * time.Second}, CheckRedirect: noRedirect}}
 }
 
 // hermesError is Hermes answering "no". Any other error means it could not be reached.
@@ -415,12 +415,25 @@ type hermesRun struct {
 
 // hermesPrompt is a question Hermes stopped at. Only the kind "approval" is a command to allow.
 type hermesPrompt struct {
-	Kind        string  `json:"kind"`
-	PromptID    string  `json:"prompt_id"`
-	Generation  int     `json:"execution_generation"`
-	Command     string  `json:"command"`
-	Description string  `json:"description"`
-	DeadlineAt  float64 `json:"deadline_at"`
+	Kind        string `json:"kind"`
+	PromptID    string `json:"prompt_id"`
+	Generation  int    `json:"execution_generation"`
+	Command     string `json:"command"`
+	Description string `json:"description"`
+	RunsOn      string `json:"runs_on"`
+	// RemainingS is used instead of the deadline, which only means something on the clock of Hermes.
+	RemainingS *float64 `json:"remaining_s"`
+	// Any of these means there is more to approve than the command.
+	ApprovalKind string          `json:"approval_kind"`
+	FileDiff     json.RawMessage `json:"file_diff"`
+	Jobs         json.RawMessage `json:"jobs"`
+	Edit         json.RawMessage `json:"edit"`
+}
+
+// showsWhole says whether the owner would see everything by reading the command.
+func (p hermesPrompt) showsWhole() bool {
+	plain := p.ApprovalKind == "" && p.FileDiff == nil && p.Jobs == nil && p.Edit == nil
+	return plain && strings.TrimSpace(p.Command) != "" && charCount(p.Command) <= maxCommandChars
 }
 
 // startRun is safe to repeat: the same key never starts a second run.
@@ -451,6 +464,7 @@ func (h *hermes) answerPrompt(ctx context.Context, runID string, prompt hermesPr
 	return h.call(ctx, http.MethodPost, "/v1/runs/"+url.PathEscape(runID)+"/approval", nil, body, &reply)
 }
 
+// stopRun only asks: the run may go on for a while, or may have just ended by itself.
 func (h *hermes) stopRun(ctx context.Context, runID string) error {
 	var reply struct{}
 	return h.call(ctx, http.MethodPost, "/v1/runs/"+url.PathEscape(runID)+"/stop", nil, map[string]any{}, &reply)

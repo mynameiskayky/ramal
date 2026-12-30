@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
+import { Commands } from '../src/commands.ts';
 import { openSqlite } from '../src/db.ts';
 import { reveal } from '../src/page-view.ts';
 import { createHub, type Hub } from '../src/server.ts';
 
 const ORIGIN = 'http://127.0.0.1:8787';
-const COOKIE = 'ramal_owner_8787';
 const HOME = 'a'.repeat(32);
 const MINUTE = 60 * 1000;
 
@@ -41,11 +41,19 @@ const post = (path: string, form: Record<string, string>, headers: Record<string
     }),
   );
 
-async function signIn(): Promise<{ cookie: string }> {
+type Owner = { 'x-ramal-owner': string };
+
+async function signIn(): Promise<Owner> {
   const response = await post('/login', { code: hub.owner.newCode() });
-  assert.deepEqual([response.status, response.headers.get('location')], [303, '/']);
-  return { cookie: response.headers.get('set-cookie')!.split(';')[0]! };
+  return { 'x-ramal-owner': ((await response.json()) as { session: string }).session };
 }
+
+async function look(owner: Owner, seen = '') {
+  const response = await get(`/state?seen=${seen}`, owner);
+  assert.equal(response.status, 200);
+  return (await response.json()) as { version: string; waiting?: number; html: string };
+}
+const problemOf = async (response: Response) => ((await response.json()) as { problem?: string }).problem ?? '';
 
 const command = (task_id: string, changes: object = {}, token = tokens.laptop, signal?: AbortSignal) =>
   hub.fetch(
@@ -59,7 +67,7 @@ const command = (task_id: string, changes: object = {}, token = tokens.laptop, s
         prompt_id: 'p1',
         command: 'rm -rf ./build',
         description: 'delete',
-        expires_at: null,
+        expires_in_s: null,
         ...changes,
       }),
       ...(signal && { signal }),
@@ -73,13 +81,14 @@ function running(): string {
   return id;
 }
 
-const idOnPage = (page: string, kind: string) => new RegExp(`value="${kind}">\\n<input type="hidden" name="id" value="([^"]+)"`).exec(page)?.[1];
+const idOnPage = (page: string, kind: string) => new RegExp(`data-kind="${kind}" data-id="([^"]+)"`).exec(page)?.[1];
 
-test('a code opens the page once, in a cookie scripts cannot read', async () => {
+test('a code opens the page once, and the session never becomes a cookie', async () => {
   const code = hub.owner.newCode();
   assert.match(code, /^[2-9A-HJ-NP-Z]{4}(-[2-9A-HJ-NP-Z]{4}){2}$/);
   const first = await post('/login', { code: ` ${code.toLowerCase().replaceAll('-', ' ')} ` });
-  assert.match(first.headers.get('set-cookie')!, new RegExp(`^${COOKIE}=[\\w-]{43}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800$`));
+  assert.equal(first.headers.get('set-cookie'), null, 'cookies go to every port of this computer');
+  assert.match(((await first.json()) as { session: string }).session, /^[\w-]{43}$/);
   assert.equal((await post('/login', { code })).status, 401, 'used');
   const old = hub.owner.newCode();
   hub.owner.newCode();
@@ -92,41 +101,41 @@ test('a code opens the page once, in a cookie scripts cannot read', async () => 
 
 test('a session ends after 7 days or when signing out', async () => {
   const [one, two] = [await signIn(), await signIn()];
-  assert.equal((await get('/', one)).status, 200);
-  await post('/logout', {}, one);
-  assert.equal((await get('/', one)).status, 303);
-  assert.equal((await get('/', two)).status, 200, 'another browser stays');
+  assert.equal((await get('/state', one)).status, 200);
+  assert.equal((await post('/logout', {}, one)).status, 200);
+  assert.equal((await get('/state', one)).status, 401);
+  assert.equal((await get('/state', two)).status, 200, 'another browser stays');
   now += 7 * 24 * 60 * MINUTE;
-  assert.equal((await get('/', two)).status, 303);
+  assert.equal((await get('/state', two)).status, 401);
 });
 
 test('without the owner session nothing is shown or decided, not even with a token', async () => {
   const id = send('Private words');
+  const session = (await signIn())['x-ramal-owner'];
   const tries: Record<string, string>[] = [
     {},
-    { cookie: `${COOKIE}=nope` },
-    { cookie: `${COOKIE}=${tokens.me}`, authorization: `Bearer ${tokens.me}` },
-    { cookie: `${COOKIE}=${tokens.laptop}`, authorization: `Bearer ${tokens.laptop}` },
+    { 'x-ramal-owner': 'nope' },
+    { 'x-ramal-owner': tokens.me, authorization: `Bearer ${tokens.me}` },
+    { 'x-ramal-owner': tokens.laptop, authorization: `Bearer ${tokens.laptop}` },
+    { cookie: `x-ramal-owner=${session}` },
   ];
   for (const headers of tries) {
-    const page = await get('/', headers);
-    assert.deepEqual([page.status, page.headers.get('location')], [303, '/login']);
-    assert.equal((await get('/state', headers)).status, 401);
-    const decided = await post('/decide', { kind: 'task', id, choice: 'approve' }, headers);
-    assert.equal(decided.status, 401);
-    assert.doesNotMatch(await decided.text(), /Private words/);
+    assert.doesNotMatch(await (await get('/', headers)).text(), /Private words/);
+    for (const refused of [await get('/state', headers), await post('/decide', { kind: 'task', id, choice: 'approve' }, headers)]) {
+      assert.equal(refused.status, 401);
+      assert.doesNotMatch(await refused.text(), /Private words/);
+    }
   }
   assert.equal(status(id), 'awaiting_approval');
 });
 
-test('a form from any other page is refused, even from another port of this computer', async () => {
+test('an answer from any other page is refused, even from another port of this computer', async () => {
   const id = send();
   const owner = await signIn();
   for (const origin of ['http://127.0.0.1:3000', 'http://localhost:8787', 'https://evil.example', 'null', '']) {
     const response = await post('/decide', { kind: 'task', id, choice: 'approve' }, { ...owner, origin });
     assert.equal(response.status, 403, origin);
   }
-  assert.equal(status(id), 'awaiting_approval');
   assert.equal((await get(`/decide?kind=task&id=${id}&choice=approve`, owner)).status, 404, 'a link cannot decide');
   assert.equal(status(id), 'awaiting_approval');
 });
@@ -134,13 +143,13 @@ test('a form from any other page is refused, even from another port of this comp
 test('the owner approves one task and denies another', async () => {
   const owner = await signIn();
   const [yes, no] = [send('Do this'), send('Do that')];
-  const page = await (await get('/', owner)).text();
+  const page = (await look(owner)).html;
   assert.match(page, /Waiting for you: 2/);
   assert.match(page, /Do this[\s\S]*Do that/, 'oldest first');
-  assert.equal((await post('/decide', { kind: 'task', id: yes, choice: 'approve' }, owner)).status, 303);
-  assert.equal((await post('/decide', { kind: 'task', id: no, choice: 'deny' }, owner)).status, 303);
+  assert.equal((await post('/decide', { kind: 'task', id: yes, choice: 'approve' }, owner)).status, 200);
+  assert.equal((await post('/decide', { kind: 'task', id: no, choice: 'deny' }, owner)).status, 200);
   assert.deepEqual([status(yes), status(no)], ['pending', 'failed']);
-  const after = await (await get('/', owner)).text();
+  const after = (await look(owner)).html;
   assert.match(after, /Nothing is waiting/);
   assert.match(after, /Approved, waiting for dev/);
   assert.match(after, /You denied it/);
@@ -158,18 +167,18 @@ test('a late or broken answer changes nothing and says so', async () => {
   hub.tasks.decide(id, false);
   const late = await post('/decide', { kind: 'task', id, choice: 'approve' }, owner);
   assert.equal(late.status, 409);
-  assert.match(await late.text(), /no longer open/);
+  assert.match(await problemOf(late), /no longer open/);
   assert.equal(status(id), 'failed');
 });
 
 test('the page tells an open tab that the list changed', async () => {
   const owner = await signIn();
-  const version = async () => ((await (await get('/state', owner)).json()) as { version: string }).version;
+  const version = async () => (await look(owner)).version;
   const empty = await version();
   const id = send();
   const one = await version();
   assert.notEqual(one, empty);
-  assert.match(await (await get('/', owner)).text(), new RegExp(`data-version="${one}"`));
+  assert.deepEqual(await look(owner, one), { version: one }, 'the list is not sent again');
   const other = send('Another');
   const two = await version();
   hub.tasks.decide(other, true);
@@ -185,21 +194,21 @@ test('text from an agent is only text, whole, and hides nothing', async () => {
   const owner = await signIn();
   const end = 'THE-VERY-END';
   send(`<script>alert(1)</script><button name="choice" value="approve">"'&\u202Eevil\u200B${'\n'.repeat(300)}${'x'.repeat(15_000)}${end}`);
-  const response = await get('/', owner);
-  const page = await response.text();
+  const page = (await look(owner)).html;
   assert.ok(page.includes('&lt;script&gt;alert(1)&lt;/script&gt;&lt;button name=&quot;choice&quot; value=&quot;approve&quot;&gt;&quot;&#39;&amp;'));
   assert.match(page, /<mark[^>]*>U\+202E<\/mark>evil<mark[^>]*>U\+200B<\/mark>/);
   assert.ok(page.includes(end));
   assert.match(page, /301 lines/);
+  const response = await get('/');
   const policy = response.headers.get('content-security-policy')!;
-  for (const part of ["default-src 'none'", "script-src 'self'", "frame-ancestors 'none'", "form-action 'self'"]) assert.ok(policy.includes(part));
+  for (const part of ["default-src 'none'", "script-src 'self'", "frame-ancestors 'none'", "form-action 'none'"]) assert.ok(policy.includes(part));
   assert.doesNotMatch(policy, /unsafe/);
   assert.equal(response.headers.get('cache-control'), 'no-store');
 });
 
 test('hidden characters are shown, normal writing is left alone', () => {
   for (const plain of ['ação, naïve\n\tok', 'emoji ❤️ 👩‍💻 fine', 'שלום 日本語', 'a\r\nb']) assert.doesNotMatch(reveal(plain), /<mark/, plain);
-  for (const hidden of ['\r', '\0', '\u001b', '\u00a0', '\u00ad', '\u2028', '\u2066', '\u3164', '\ufeff', '\u{e0041}', '\u{e0100}', 'a\ufe0f', 'a\u200db', '\ud83d']) {
+  for (const hidden of ['\r', '\0', '\u001b', '\u00a0', '\u00ad', '\u2028', '\u2066', '\u3164', '\ufeff', '\u{e0041}', '\u{e0100}', '\u{1d159}', '\u{13441}', 'a\ufe0f', 'a\u200db', '\ud83d']) {
     assert.match(reveal(hidden), /<mark/, JSON.stringify(hidden));
   }
 });
@@ -212,22 +221,22 @@ test('a command waits on the page and the answer goes back to the connector', as
     assert.deepEqual(await (await command(task, prompt)).json(), { choice: null }, 'nobody answered yet');
     const call = command(task, prompt);
     await new Promise((resolve) => setTimeout(resolve, 5));
-    const page = await (await get('/', owner)).text();
+    const page = (await look(owner)).html;
     assert.match(page, /rm -rf \.\/build/);
     await post('/decide', { kind: 'command', id: idOnPage(page, 'command')!, choice }, owner);
     assert.deepEqual(await (await call).json(), { choice: expected });
     assert.deepEqual(await (await command(task, prompt)).json(), { choice: expected }, 'an answer lost on the way is given again');
-    assert.doesNotMatch(await (await get('/', owner)).text(), /rm -rf/);
+    assert.doesNotMatch((await look(owner)).html, /rm -rf/);
   }
 });
 
 test('a command nobody asks about any more leaves the page', async () => {
   const owner = await signIn();
   const task = running();
-  const shown = async () => /rm -rf/.test(await (await get('/', owner)).text());
+  const shown = async () => /rm -rf/.test((await look(owner)).html);
   await command(task);
   assert.equal(await shown(), true, 'between two calls');
-  const id = idOnPage(await (await get('/', owner)).text(), 'command')!;
+  const id = idOnPage((await look(owner)).html, 'command')!;
   now += 5_000;
   assert.equal(await shown(), false, 'the connector went silent');
   assert.equal((await post('/decide', { kind: 'command', id, choice: 'approve' }, owner)).status, 409);
@@ -235,12 +244,16 @@ test('a command nobody asks about any more leaves the page', async () => {
   const stop = new AbortController();
   const call = command(task, { prompt_id: 'p2' }, tokens.laptop, stop.signal);
   await new Promise((resolve) => setTimeout(resolve, 5));
-  assert.equal(await shown(), true);
+  const before = idOnPage((await look(owner)).html, 'command');
+  assert.ok(before);
   stop.abort();
   await call.catch(() => {});
   assert.equal(await shown(), false, 'the connector hung up');
+  await command(task, { prompt_id: 'p2' });
+  assert.equal(idOnPage((await look(owner)).html, 'command'), before, 'it came back, and the open page still works');
+  now += 5_000;
 
-  await command(task, { prompt_id: 'p3', expires_at: new Date(now + 1_000).toISOString() });
+  await command(task, { prompt_id: 'p3', expires_in_s: 1 });
   assert.equal(await shown(), true);
   now += 1_000;
   assert.equal(await shown(), false, 'the agent gave up');
@@ -255,7 +268,7 @@ test('only the connector and the computer that hold the task can ask, and only a
   assert.equal(await code(await command(task, { instance: 'b'.repeat(32) })), 'task_not_found');
   assert.equal(await code(await command(send('Not approved'))), 'task_not_found');
   assert.equal((await command(task, {}, tokens.me)).status, 401);
-  now += 60 * MINUTE;
+  now += 63 * MINUTE;
   hub.tasks.sweep();
   assert.equal(await code(await command(task)), 'task_not_found', 'the task ended');
 });
@@ -271,4 +284,41 @@ test('old tasks end by themselves when the hub starts', async () => {
   const second = createHub({ sql, now: () => now + 7 * 24 * 60 * MINUTE });
   assert.equal(second.tasks.get('me', id).status, 'failed');
   await second.close();
+});
+
+test('one task cannot flood the page with commands, and old ones are forgotten', async () => {
+  const task = running();
+  for (let n = 0; n < 20; n += 1) assert.equal((await command(task, { prompt_id: `p${n}` })).status, 200);
+  assert.notEqual((await command(task, { prompt_id: 'one-more' })).status, 200);
+  assert.equal((await command(task, { prompt_id: 'p0' })).status, 200, 'the known ones still work');
+});
+
+test('the label of a task survives the deletion of its text', async () => {
+  const owner = await signIn();
+  hub.tasks.decide(send('Secret'), false);
+  now += 24 * 60 * MINUTE;
+  hub.tasks.sweep();
+  assert.match((await look(owner)).html, /You denied it/);
+});
+
+test('a database that is busy is explained, and nothing is decided', async () => {
+  const owner = await signIn();
+  const id = send();
+  const decide = hub.tasks.decide;
+  hub.tasks.decide = () => {
+    throw new Error('database is locked: Private words');
+  };
+  const response = await post('/decide', { kind: 'task', id, choice: 'approve' }, owner);
+  hub.tasks.decide = decide;
+  assert.equal(response.status, 503);
+  assert.match(await problemOf(response), /^The hub could not do that now, so nothing changed/);
+});
+
+test('the regular cleaning also forgets old commands', (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const sweep = t.mock.method(Commands.prototype, 'sweep');
+  const other = createHub({ sql: openSqlite(':memory:') });
+  t.mock.timers.tick(30_000);
+  assert.equal(sweep.mock.callCount(), 2, 'at the start and 30 seconds later');
+  return other.close();
 });

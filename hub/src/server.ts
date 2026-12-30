@@ -72,6 +72,7 @@ export function createHub({ sql, sources, now = Date.now, timing }: HubOptions):
 
   const sweep = () => {
     try {
+      commands.sweep();
       services.tasks.sweep();
     } catch (error) {
       // Such as a database locked for too long. The next round tries again.

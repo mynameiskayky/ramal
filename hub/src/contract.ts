@@ -70,7 +70,8 @@ export const requests = {
     prompt_id: id,
     command: z.string().min(1).max(20_000),
     description: z.string().max(1_000),
-    expires_at: time.nullable(),
+    /** How long the agent will wait. A duration, because the two computers may disagree about the time. */
+    expires_in_s: z.number().int().min(0).max(30 * 24 * 60 * 60).nullable(),
   }),
   wait: z.strictObject({ contract }),
 };

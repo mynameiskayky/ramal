@@ -25,6 +25,8 @@ export interface Task {
   approved_by: string | null;
   /** When the hub deleted the text and the result. */
   erased_at: number | null;
+  /** Why the hub ended it: denied, expired, timed_out or cancelled. null when an agent did. */
+  end_reason: string | null;
 }
 
 export interface SendInput {
@@ -52,9 +54,13 @@ const DAY_MS = 24 * HOUR_MS;
 
 const MAX_TASKS_PER_CONVERSATION = 6;
 const MAX_TASKS_PER_HOUR = 20;
+/** More than this is not read any more, only clicked away. */
+const MAX_WAITING = 20;
 /** How long a task may wait to be approved and accepted, and then how long it may take. */
 const START_WITHIN_MS = 7 * DAY_MS;
 const FINISH_WITHIN_MS = 60 * MINUTE_MS;
+/** After that time a connector stops the run itself, and needs a moment to say how it ended. */
+const CONNECTOR_GRACE_MS = 3 * MINUTE_MS;
 /** How long text and result are kept after the end. */
 const KEEP_MS = DAY_MS;
 const ERASED = '[deleted: the hub keeps the text of a task for 24 hours after it ends]';
@@ -76,6 +82,7 @@ function toTask(row: Row): Task {
     approved_at: row.approved_at as number | null,
     approved_by: row.approved_by as string | null,
     erased_at: row.erased_at as number | null,
+    end_reason: row.end_reason as string | null,
   };
 }
 
@@ -85,6 +92,8 @@ export class Tasks {
   readonly #agents: Agents;
   readonly #now: () => number;
   readonly #changed: () => void;
+  /** True until deleted text is known to be gone from the disk, also after a restart. */
+  #leftovers = true;
 
   /** `changed` runs after every new task or new status, so whoever is waiting can look again. */
   constructor(sql: Sql, agents: Agents, now: () => number = Date.now, changed: () => void = () => {}) {
@@ -189,7 +198,7 @@ export class Tasks {
 
   updateAsConnector(connector: string, instance: string, id: string, input: UpdateInput): Task {
     const task = this.#find(id);
-    if (!task || this.#agents.connectorOf(task.to) !== connector) throw notFound(id);
+    if (!task || task.approved_at === null || this.#agents.connectorOf(task.to) !== connector) throw notFound(id);
     return this.#update(task, input, instance);
   }
 
@@ -227,7 +236,7 @@ export class Tasks {
           id,
         )
       : this.#sql.run(
-          `UPDATE tasks SET status = 'failed', updated_at = ?,
+          `UPDATE tasks SET status = 'failed', end_reason = 'denied', updated_at = ?,
              result = 'denied: your user read this task and did not approve it. Nothing was done. Do not send it again unless your user asks you to.'
            WHERE id = ? AND status = 'awaiting_approval' RETURNING id`,
           now,
@@ -253,30 +262,32 @@ export class Tasks {
     const now = this.#now();
     const ended = [
       ...this.#sql.run(
-        `UPDATE tasks SET status = 'failed', updated_at = ?,
+        `UPDATE tasks SET status = 'failed', end_reason = 'expired', updated_at = ?,
            result = 'expired: nobody ' || IIF(status = 'pending', 'accepted', 'approved') || ' this task in 7 days. Nothing was done.'
          WHERE status IN ('awaiting_approval', 'pending') AND created_at <= ? RETURNING id`,
         now,
         now - START_WITHIN_MS,
       ),
       ...this.#sql.run(
-        `UPDATE tasks SET status = 'failed', updated_at = ?,
+        `UPDATE tasks SET status = 'failed', end_reason = 'timed_out', updated_at = ?,
            result = 'timed_out: there was no result in 60 minutes. This task may or may not have been done. It was not repeated. Check before sending it again.'
-         WHERE status = 'in_progress' AND accepted_at <= ? RETURNING id`,
+         WHERE status = 'in_progress' AND accepted_at <= IIF(accepted_by = 'agent', ?, ?) RETURNING id`,
         now,
         now - FINISH_WITHIN_MS,
+        now - FINISH_WITHIN_MS - CONNECTOR_GRACE_MS,
       ),
     ];
     const erased = this.#sql.run(
-      `UPDATE tasks SET text = ?, result = ?, erased_at = ?
+      `UPDATE tasks SET text = ?, result = IFNULL(end_reason || ': ', '') || ?, erased_at = ?
        WHERE status IN ('done', 'failed') AND erased_at IS NULL AND updated_at <= ? RETURNING id`,
       ERASED,
       ERASED,
       now,
       now - KEEP_MS,
     );
-    // The old text also sits in the write-ahead file until it is folded into the database.
-    if (erased.length) this.#sql.run('PRAGMA wal_checkpoint(TRUNCATE)');
+    // The old text also sits in the write-ahead file. Someone reading may prevent this, so insist.
+    this.#leftovers ||= erased.length > 0;
+    if (this.#leftovers) this.#leftovers = !this.#sql.flush();
     if (ended.length) this.#changed();
   }
 
@@ -289,7 +300,7 @@ export class Tasks {
       to,
     );
     const cancelled = this.#sql.run(
-      `UPDATE tasks SET status = 'failed', updated_at = ?,
+      `UPDATE tasks SET status = 'failed', end_reason = 'cancelled', updated_at = ?,
          result = 'cancelled: the access used to send this task was taken back before it started. Nothing was done.'
        WHERE from_agent = ? AND to_agent = COALESCE(?, to_agent) AND status IN ('awaiting_approval', 'pending') RETURNING id`,
       this.#now(),
@@ -390,7 +401,7 @@ export class Tasks {
 
   #insert(from: string, input: SendInput): Task {
     const id = randomUUID();
-    const { conversation, hop } = this.#place(from, input, id);
+    const { conversation, hop } = this.#place(from, input);
     const now = this.#now();
     this.#requireRoom(from, input.to, now);
     const trusted = this.#agents.trusts(from, input.to);
@@ -421,24 +432,38 @@ export class Tasks {
       to,
       now - HOUR_MS,
     );
-    if (Number(row!.total) < MAX_TASKS_PER_HOUR) return;
+    if (Number(row!.total) >= MAX_TASKS_PER_HOUR) {
+      throw new HubError(
+        'rate_limited',
+        `you already sent ${MAX_TASKS_PER_HOUR} tasks to "${to}" in the last hour. Nothing was sent. Stop and tell your user.`,
+      );
+    }
+    const waiting = this.#sql.run(
+      "SELECT 1 FROM tasks WHERE from_agent = ? AND to_agent = ? AND status = 'awaiting_approval'",
+      from,
+      to,
+    );
+    if (waiting.length < MAX_WAITING) return;
     throw new HubError(
       'rate_limited',
-      `you already sent ${MAX_TASKS_PER_HOUR} tasks to "${to}" in the last hour. Nothing was sent. Stop and tell your user.`,
+      `${MAX_WAITING} of your tasks to "${to}" still wait for your user's approval. Nothing was sent. Tell your user.`,
     );
   }
 
   /** A task without reply_to opens a conversation; with it, it joins one, up to the limit. */
-  #place(from: string, input: SendInput, id: string): { conversation: string; hop: number } {
-    if (input.reply_to === undefined) return { conversation: id, hop: 1 };
+  #place(from: string, input: SendInput): { conversation: string; hop: number } {
+    if (input.reply_to === undefined) return { conversation: randomUUID(), hop: 1 };
     const parent = this.#visible(from, input.reply_to);
     if (parent.from !== input.to && parent.to !== input.to) throw notFound(input.reply_to);
+    // What the other side sent and was not approved must not show, not even as a number that jumps.
     const [row] = this.#sql.run(
-      'SELECT COUNT(*) AS total FROM tasks WHERE conversation_id = ?',
+      `SELECT COUNT(approved_at) AS approved, COALESCE(SUM(approved_at IS NOT NULL OR from_agent = ?), 0) AS known
+       FROM tasks WHERE conversation_id = ?`,
+      from,
       parent.conversation_id,
     );
-    const hop = Number(row!.total) + 1;
-    if (hop > MAX_TASKS_PER_CONVERSATION) {
+    const hop = Number(row!.approved) + 1;
+    if (Number(row!.known) >= MAX_TASKS_PER_CONVERSATION) {
       throw new HubError(
         'hop_limit',
         `this conversation already has ${MAX_TASKS_PER_CONVERSATION} tasks. Nothing was sent. Stop and tell your user where it stands.`,

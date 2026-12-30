@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -33,6 +33,14 @@ function start(path = ':memory:') {
   tasks = new Tasks(sql, agents, () => now, () => (changes += 1));
 }
 
+/** Like start, for a file that already has the agents "me" and "dev". */
+function upgrade(path: string) {
+  now = 1_800_000_000_000;
+  sql = openSqlite(path);
+  agents = new Agents(sql);
+  tasks = new Tasks(sql, agents, () => now);
+}
+
 beforeEach(() => start());
 
 const send = (text = 'Fix it', extra: { idempotency_key?: string; reply_to?: string } = {}) =>
@@ -64,7 +72,10 @@ test('a new task waits, and its receiver cannot tell that it exists', () => {
   assert.deepEqual(tasks.inbox('dev', 20).to_do, []);
   assert.equal(tasks.takeNews('dev'), undefined);
   assert.deepEqual(forDev(), []);
-  assert.throws(() => tasks.updateAsConnector('laptop', HOME, id, { action: 'accept' }), /invalid_transition/);
+  const accept = (task: string) => tasks.updateAsConnector('laptop', HOME, task, { action: 'accept' });
+  assert.equal(words(() => accept(id)).replaceAll(id, 'nope'), missing);
+  tasks.decide(id, false);
+  assert.equal(words(() => accept(id)).replaceAll(id, 'nope'), missing, 'denied is as hidden as waiting');
 });
 
 test('after the ok the task moves and the receiver is told', () => {
@@ -127,6 +138,7 @@ test('at most 20 new tasks an hour for each pair, and a repeat is not new', () =
   assert.throws(() => send('21'), /rate_limited: .*Nothing was sent/);
   assert.equal(send('20').status, 'awaiting_approval', 'a repeat is not a new task');
   assert.equal(tasks.send('me', { to: 'ops', text: 'x' }).duplicate, false);
+  for (const { id } of tasks.awaitingApproval()) tasks.decide(id, false);
   now += HOUR - 1;
   assert.throws(() => send('21'), /rate_limited/);
   now += 1;
@@ -150,8 +162,18 @@ test('an accepted task without a result in 60 minutes fails without a claim abou
   const { id } = send();
   tasks.decide(id, true);
   now += 3 * HOUR; // the clock starts when it is accepted
+  const byAgent = send('Another').id;
+  tasks.decide(byAgent, true);
   tasks.updateAsConnector('laptop', HOME, id, { action: 'accept' });
+  tasks.update('dev', byAgent, { action: 'accept' });
   now += HOUR - 1;
+  tasks.sweep();
+  assert.equal(tasks.get('me', byAgent).status, 'in_progress');
+  now += 1;
+  tasks.sweep();
+  assert.match(tasks.get('me', byAgent).result!, /^timed_out: .*may or may not/);
+  // The connector stops the run at 60 minutes and gets 3 more to report it.
+  now += 3 * MINUTE - 1;
   tasks.sweep();
   assert.equal(tasks.get('me', id).status, 'in_progress');
   now += 1;
@@ -209,6 +231,75 @@ test('a database from before the approval keeps its tasks, and what had not star
     assert.equal(agents.trusts('me', 'dev'), false);
     sql.run('PRAGMA user_version = 99');
     assert.throws(() => openSqlite(path), /newer Ramal/);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test('tasks that were not approved leave no trace in the conversation', () => {
+  const hidden = send('first');
+  tasks.decide(hidden.id, false);
+  const visible = send('second', { reply_to: hidden.id });
+  tasks.decide(visible.id, true);
+  for (const text of ['a', 'b', 'c']) tasks.decide(send(text, { reply_to: hidden.id }).id, false);
+  const seen = tasks.get('dev', visible.id);
+  assert.equal(seen.hop, 1);
+  assert.notEqual(seen.conversation_id, hidden.id);
+  assert.notEqual(seen.conversation_id, send('another subject').conversation_id);
+  const reply = (text: string) => tasks.send('dev', { to: 'me', text, reply_to: visible.id }).task;
+  assert.equal(reply('1').hop, 2);
+  for (const text of ['2', '3', '4', '5']) reply(text);
+  assert.throws(() => reply('6'), /hop_limit/, 'its own waiting tasks do count');
+  assert.throws(() => send('d', { reply_to: visible.id }) && send('e', { reply_to: visible.id }), /hop_limit/);
+});
+
+test('at most 20 tasks of a pair wait at the same time', () => {
+  for (let n = 1; n <= 20; n += 1) send(String(n));
+  now += HOUR;
+  assert.throws(() => send('21'), /rate_limited: 20 of your tasks to "dev" still wait/);
+  tasks.decide(tasks.awaitingApproval()[0]!.id, false);
+  assert.equal(send('21').status, 'awaiting_approval');
+});
+
+test('a hub from before the approval cannot release a task in an upgraded file', () => {
+  // The INSERT of delivery 2.
+  sql.run(
+    `INSERT INTO tasks (id, from_agent, to_agent, text, status, reply_to, conversation_id, hop, created_at, updated_at)
+     VALUES ('old', 'me', 'dev', 'x', 'pending', NULL, 'old', 1, ?, ?) RETURNING *`,
+    now,
+    now,
+  );
+  assert.deepEqual(forDev(), []);
+  assert.deepEqual(tasks.awaitingApproval().map((task) => task.id), ['old']);
+});
+
+test('deleted text is chased until it is gone, even if someone was reading or it is from an old version', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ramal-leftover-'));
+  try {
+    const path = join(dir, 'ramal.sqlite');
+    const disk = () => ['', '-wal'].map((suffix) => (existsSync(path + suffix) ? readFileSync(path + suffix, 'latin1') : '')).join('');
+    const old = new DatabaseSync(path);
+    old.exec(readFileSync(new URL('./old-database.sql', import.meta.url), 'utf8'));
+    old.exec("CREATE TABLE junk (x); INSERT INTO junk VALUES (replace(hex(zeroblob(9000)), '00', 'OLD-SECRET')); DROP TABLE junk");
+    old.close();
+    assert.ok(disk().includes('OLD-SECRET'));
+
+    upgrade(path);
+    assert.ok(!disk().includes('OLD-SECRET'));
+    const { id } = send('NEW-SECRET');
+    tasks.decide(id, false);
+    const reader = new DatabaseSync(path);
+    reader.exec('BEGIN; SELECT * FROM tasks');
+    reader.prepare('SELECT * FROM tasks').all();
+    now += DAY;
+    const started = performance.now();
+    tasks.sweep();
+    assert.ok(performance.now() - started < 1_000, 'the hub does not stop to wait for the reader');
+    assert.ok(disk().includes('NEW-SECRET'));
+    reader.exec('COMMIT');
+    reader.close();
+    tasks.sweep();
+    assert.ok(!disk().includes('NEW-SECRET'));
   } finally {
     rmSync(dir, { recursive: true });
   }

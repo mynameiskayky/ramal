@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
 )
 
@@ -19,28 +18,42 @@ type ownerQuestions struct {
 	local *hermes
 	item  task
 	runID string
-	open  map[string]context.CancelFunc
+	open  map[promptKey]context.CancelFunc
+	// warned is set once Hermes waits for something that is not a command.
+	warned bool
+}
+
+// promptKey ties an answer to everything the owner saw, not only to an id.
+type promptKey struct {
+	id         string
+	generation int
+	command    string
 }
 
 // keep starts asking about new prompts and stops asking about the ones that are gone.
-func (q *ownerQuestions) keep(ctx context.Context, prompts []hermesPrompt) {
-	current := map[string]bool{}
+func (q *ownerQuestions) keep(ctx context.Context, waiting bool, prompts []hermesPrompt) {
+	current := map[promptKey]bool{}
 	for _, prompt := range prompts {
 		if prompt.Kind != "approval" || prompt.PromptID == "" {
 			continue
 		}
-		current[prompt.PromptID] = true
-		if q.open[prompt.PromptID] != nil {
+		key := promptKey{prompt.PromptID, prompt.Generation, prompt.Command}
+		current[key] = true
+		if q.open[key] != nil {
 			continue
 		}
 		asking, cancel := context.WithCancel(ctx)
-		q.open[prompt.PromptID] = cancel
+		q.open[key] = cancel
 		q.c.jobs.Go(func() { q.settle(asking, prompt) })
 	}
-	for id, cancel := range q.open {
-		if !current[id] {
+	if waiting && len(current) == 0 && !q.warned {
+		q.warned = true
+		q.c.log.Printf("task %s: Hermes waits for something that only it can show. Answer it there", q.item.TaskID)
+	}
+	for key, cancel := range q.open {
+		if !current[key] {
 			cancel()
-			delete(q.open, id)
+			delete(q.open, key)
 		}
 	}
 }
@@ -71,19 +84,24 @@ func (q *ownerQuestions) settle(ctx context.Context, prompt hermesPrompt) {
 // which counts as a no.
 func (q *ownerQuestions) ask(ctx context.Context, prompt hermesPrompt) string {
 	// The owner decides about what is on the screen, so what does not fit there whole is not allowed.
-	if strings.TrimSpace(prompt.Command) == "" || charCount(prompt.Command) > maxCommandChars {
-		q.c.log.Printf("task %s: denied a command that cannot be shown whole", q.item.TaskID)
+	if !prompt.showsWhole() {
+		q.c.log.Printf("task %s: denied a request that the page cannot show whole", q.item.TaskID)
 		return "deny"
 	}
 	call := approvalCall{TaskID: q.item.TaskID, PromptID: prompt.PromptID, Command: prompt.Command}
-	call.Description, _ = cutText(prompt.Description, maxDescriptionChars)
-	if prompt.DeadlineAt > 0 {
-		at := isoTime(prompt.DeadlineAt)
-		call.ExpiresAt = &at
+	call.Description, _ = cutText(prompt.Description, maxDescriptionChars-100)
+	if prompt.RunsOn != "" {
+		runsOn, _ := cutText(prompt.RunsOn, 50)
+		call.Description += " (runs on: " + runsOn + ")"
 	}
+	seen := time.Now()
 	q.c.log.Printf("task %s waits for your approval on the Ramal page", q.item.TaskID)
 	delay := q.c.minBackoff
 	for ctx.Err() == nil {
+		if prompt.RemainingS != nil {
+			left := max(0, int(*prompt.RemainingS-time.Since(seen).Seconds()))
+			call.ExpiresInS = &left
+		}
 		started := time.Now()
 		reply, err := q.c.hub.askOwner(ctx, call)
 		if err == nil && reply.Choice != nil {

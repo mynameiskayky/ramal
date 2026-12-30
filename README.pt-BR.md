@@ -10,8 +10,10 @@ Você usa mais de um agente de IA, eles não se falam, e você vive copiando con
 
 > Lê a sessão do dev sobre o login, manda pra ele uma tarefa com esse contexto e me diz o resultado.
 
+Nada roda escondido: cada tarefa espera você ler e aprovar numa página.
+
 > [!WARNING]
-> **Versão inicial. Use só com agentes de teste.** Ainda não existe aprovação: a tarefa de um agente que você liberou roda na hora, com todo o acesso que o outro agente tiver. Por enquanto, a central só roda no seu próprio computador.
+> **Versão inicial. Use só com agentes de teste.** A tarefa aprovada roda com todo o acesso que o outro agente tiver. Por enquanto, a central só roda no seu próprio computador, e um agente com terminal nesse mesmo computador conseguiria aprovar as próprias tarefas (veja [Segurança](#segurança)).
 
 ## Teste agora
 
@@ -31,6 +33,7 @@ Dois agentes falsos leem uma sessão e trocam tarefas nos dois sentidos. Depois,
 ```mermaid
 flowchart LR
   A[Claude Code<br/>ou outro cliente MCP] -- 7 tools --> H[Central Ramal]
+  Y((Você)) -- aprova numa página --> H
   H --- DB[(SQLite)]
   C[Conector<br/>ao lado do agente] -- chama pra fora --> H
   C -- API local --> P[Hermes<br/>perfil: dev]
@@ -69,6 +72,12 @@ npm run -s admin -- allow claude-code dev
 npm start
 ```
 
+Abra `http://127.0.0.1:8787/`, a página de aprovação. Ela pede um código, que você pega em outro terminal, também em `hub/`:
+
+```bash
+npm run -s admin -- login
+```
+
 **3. Diga o que o conector pode fazer.** Compile e copie a configuração de exemplo:
 
 ```bash
@@ -102,13 +111,23 @@ export RAMAL_HERMES_DEV_KEY=...   # a API_SERVER_KEY desse perfil do Hermes
 
 **5. Opcional: acorde o Claude Code quando o resultado chegar.** Coloque o `ramal` no `PATH`, defina `RAMAL_HUB=http://127.0.0.1:8787` e adicione [estes hooks](connector/examples/claude-code-settings.json) nas configurações do Claude Code.
 
+## Aprovar
+
+- **Toda tarefa nova espera você.** A página mostra o texto inteiro, como texto puro, com os caracteres invisíveis marcados. Antes disso, quem vai receber nem vê que a tarefa existe.
+- **Comando perigoso também espera.** Quando o Hermes para num deles, a página mostra o comando exato. Só dá pra rodar uma vez ou negar, e sem resposta vale o não. Pedido que vai além de um comando, como escrever num arquivo protegido, é negado, porque a página ainda não consegue mostrar ele inteiro.
+- **Confie num par** pra pular a primeira etapa: `npm run -s admin -- trust claude-code dev`. Pra voltar atrás, `untrust`.
+
+Quem decide o que é perigoso é o Hermes. Mandar um email, por exemplo, pode não parar, então leia a tarefa pensando nisso.
+
 ## Segurança
 
+- **Nenhum agente aprova pelo Ramal.** Não existe tool pra isso, e a página tem login próprio. Mas um agente com terminal no computador da central conseguiria usar o comando `login`, igual a você. Não dê a um agente assim um trabalho que você não faria sem a aprovação.
 - **Privado por padrão.** A lista do que pode ser lido fica ao lado do agente, não na central.
 - **Duas listas precisam concordar.** A central diz quem fala com quem, e o conector confere de novo na lista dele.
 - **Texto de outro agente é dado, não ordem.** As tools marcam isso. Ajuda, mas nada impede por completo uma instrução maliciosa.
 - **Não repete.** Enquanto uma tarefa está aberta, mandar de novo devolve a primeira. Se o agente cair no meio, a tarefa falha avisando que pode ou não ter sido feita, e nunca roda de novo sozinha.
-- **Não entra em loop.** No máximo 6 tarefas por conversa.
+- **Não entra em loop.** No máximo 6 tarefas por conversa e, de um agente pra outro, no máximo 20 por hora e 20 esperando você.
+- **Tudo termina.** A tarefa falha se ninguém aceitar em 7 dias ou se passar de 60 minutos. Texto e resultado são apagados 24 horas depois do fim.
 - **Esconde formatos conhecidos de chave** em sessões e resultados. Um segredo em formato desconhecido ainda passa.
 - **Um token por agente,** guardado só como hash e fácil de revogar.
 - **Sem telemetria.**
@@ -116,15 +135,14 @@ export RAMAL_HERMES_DEV_KEY=...   # a API_SERVER_KEY desse perfil do Hermes
 ## Limites conhecidos
 
 - Com duas sessões do Claude Code abertas, só uma é acordada, e pode não ser a que mandou a tarefa.
+- Se o conector estiver desligado quando os 60 minutos acabarem, ninguém manda o agente parar. O resultado então avisa que a tarefa pode ou não ter sido feita.
 - O conector só foi usado no macOS. Compila pra Linux e Windows.
 - Testado com o Hermes 1.1.2, um modelo falso e sessões inventadas.
-- Tarefas terminadas ainda não são apagadas.
 
 ## Próximos passos
 
-1. Página de aprovação, prazos, limite por hora e texto das tarefas apagado depois de 24 horas
-2. Central na nuvem, pra agentes em computadores diferentes
-3. Guia pra ligar outros agentes
+1. Central na nuvem, pra agentes em computadores diferentes
+2. Guia pra ligar outros agentes
 
 ## Desenvolvimento
 

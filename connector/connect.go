@@ -32,7 +32,9 @@ type connector struct {
 	minBackoff time.Duration
 	maxBackoff time.Duration
 	runPoll    time.Duration
-	maxHeld    int
+	// stopWait is how long a stopped run gets to say how it ended.
+	stopWait time.Duration
+	maxHeld  int
 
 	mu    sync.Mutex
 	busy  map[string]bool
@@ -43,7 +45,7 @@ type connector struct {
 func newConnector(hub *hubClient, loadConfig func() (*Config, error), logger *log.Logger) *connector {
 	return &connector{
 		hub: hub, loadConfig: loadConfig, log: logger,
-		minBackoff: time.Second, maxBackoff: 30 * time.Second, runPoll: 2 * time.Second, maxHeld: maxHeldTasks,
+		minBackoff: time.Second, maxBackoff: 30 * time.Second, runPoll: 2 * time.Second, stopWait: 20 * time.Second, maxHeld: maxHeldTasks,
 		busy: map[string]bool{}, slots: map[string]chan struct{}{},
 	}
 }
@@ -223,11 +225,9 @@ func (c *connector) work(ctx context.Context, item task) {
 		return
 	}
 	if item.Status == "pending" {
-		if !c.accept(ctx, item) {
+		if !c.accept(ctx, &item) {
 			return
 		}
-		now := time.Now()
-		item.AcceptedAt = &now
 	}
 	action, text := c.deliver(ctx, item)
 	if action == "" {
@@ -244,14 +244,14 @@ func (c *connector) work(ctx context.Context, item task) {
 }
 
 // accept waits until Hermes is ready, so a task only leaves the queue when it can start.
-func (c *connector) accept(ctx context.Context, item task) bool {
+func (c *connector) accept(ctx context.Context, item *task) bool {
 	delay := c.minBackoff
 	warned := false
 	for ctx.Err() == nil {
 		agent, ok, err := c.agent(item.AgentID)
 		if err == nil && (!ok || !agent.acceptsTasksFrom(item.From)) {
-			if c.move(ctx, item, "accept", "") {
-				c.move(ctx, item, "fail", fmt.Sprintf(
+			if c.move(ctx, *item, "accept", "") {
+				c.move(ctx, *item, "fail", fmt.Sprintf(
 					"refused: %q does not accept tasks from %q. Nothing was done. Tell your user: this is set in the connector config on that computer.",
 					item.AgentID, item.From))
 			}
@@ -265,7 +265,10 @@ func (c *connector) accept(ctx context.Context, item task) bool {
 			}
 		}
 		if err == nil {
-			return c.move(ctx, item, "accept", "")
+			// Round drops the clock that stops while the computer sleeps.
+			now := time.Now().Round(0)
+			item.AcceptedAt = &now
+			return c.move(ctx, *item, "accept", "")
 		}
 		if !warned && ctx.Err() == nil {
 			warned = true
@@ -325,10 +328,11 @@ func (c *connector) follow(ctx context.Context, local *hermes, item task, runID 
 	delay := c.minBackoff
 	asking, stopAsking := context.WithCancel(ctx)
 	defer stopAsking()
-	questions := &ownerQuestions{c, local, item, runID, map[string]context.CancelFunc{}}
+	questions := &ownerQuestions{c: c, local: local, item: item, runID: runID, open: map[promptKey]context.CancelFunc{}}
 	for ctx.Err() == nil {
 		if time.Since(*item.AcceptedAt) > taskDeadline {
-			return "fail", c.stop(ctx, local, item, runID)
+			stopAsking() // nothing may be approved for a task that is being stopped
+			return c.stop(ctx, local, item, runID)
 		}
 		run, err := local.getRun(ctx, runID)
 		if hasStatus(err, http.StatusNotFound) {
@@ -339,44 +343,69 @@ func (c *connector) follow(ctx context.Context, local *hermes, item task, runID 
 			continue
 		}
 		delay = c.minBackoff
-		output := redact(run.Output, local.key)
-		switch run.Status {
-		case "completed":
-			if strings.TrimSpace(output) == "" {
-				output = "The agent finished without writing an answer."
-			}
-			return "done", output
-		case "failed", "cancelled", "interrupted":
-			reason := run.Status + ": the agent stopped before finishing. Part of the task may have been done."
-			if run.Error != "" {
-				reason += "\n" + redact(run.Error, local.key)
-			}
-			return "fail", reason
-		case "unknown":
-			return "fail", unknownOutcome
-		case "waiting_for_approval":
-			questions.keep(asking, run.Controls)
-		default:
-			questions.keep(asking, nil)
+		if action, text := outcome(*run, local.key); action != "" {
+			return action, text
 		}
+		waiting := run.Status == "waiting_for_approval"
+		if !waiting {
+			run.Controls = nil
+		}
+		questions.keep(asking, waiting, run.Controls)
 		c.pause(ctx, c.runPoll)
 	}
 	return "", ""
 }
 
-// stop ends a run that took too long, and says honestly whether that worked.
-func (c *connector) stop(ctx context.Context, local *hermes, item task, runID string) string {
+// outcome returns the final action and text of a run, or "" while it goes on.
+func outcome(run hermesRun, key string) (action, text string) {
+	switch run.Status {
+	case "completed":
+		output := redact(run.Output, key)
+		if strings.TrimSpace(output) == "" {
+			output = "The agent finished without writing an answer."
+		}
+		return "done", output
+	case "failed", "cancelled", "interrupted":
+		reason := run.Status + ": the agent stopped before finishing. Part of the task may have been done."
+		if run.Error != "" {
+			reason += "\n" + redact(run.Error, key)
+		}
+		return "fail", reason
+	case "unknown":
+		return "fail", unknownOutcome
+	}
+	return "", ""
+}
+
+// stop ends a run that took too long. It claims only what it saw: the run may finish by itself
+// just before, or go on for a while after Hermes takes the request.
+func (c *connector) stop(ctx context.Context, local *hermes, item task, runID string) (action, text string) {
 	delay := c.minBackoff
 	for range 3 {
 		err := local.stopRun(ctx, runID)
 		if err == nil {
-			c.log.Printf("task %s took too long, so run %s was stopped", item.TaskID, runID)
-			return "timed_out: the agent was stopped after 60 minutes. Part of the task may have been done. It was not repeated."
+			break
 		}
 		c.log.Printf("task %s took too long, and run %s could not be stopped: %v", item.TaskID, runID, err)
 		delay = c.pause(ctx, delay)
 	}
-	return "timed_out: there was no result in 60 minutes, and the agent could not be stopped, so it may still be working. Tell your user to look at it."
+	for end := time.Now().Add(c.stopWait); time.Now().Before(end) && ctx.Err() == nil; c.pause(ctx, c.runPoll) {
+		run, err := local.getRun(ctx, runID)
+		if err != nil {
+			continue
+		}
+		switch action, text := outcome(*run, local.key); {
+		case action == "done":
+			return action, text
+		case action == "fail" && run.Status != "unknown":
+			c.log.Printf("task %s took too long, so run %s was stopped", item.TaskID, runID)
+			return "fail", "timed_out: the agent was stopped after 60 minutes. Part of the task may have been done. It was not repeated."
+		}
+	}
+	if ctx.Err() != nil {
+		return "", ""
+	}
+	return "fail", "timed_out: there was no result in 60 minutes, and the agent did not confirm that it stopped, so it may still be working. Tell your user to look at it."
 }
 
 // prompt must stay the same for the same task: Hermes compares it when the key is repeated.

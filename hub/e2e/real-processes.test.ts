@@ -64,7 +64,7 @@ function startHermes(): Promise<string> {
       return send(200, {});
     }
     if (path.startsWith('/v1/runs/') && stopped) {
-      const prompt = { kind: 'approval', prompt_id: 'p1', execution_generation: 1, command: COMMAND, description: 'delete', deadline_at: Date.now() / 1000 + 300 };
+      const prompt = { kind: 'approval', prompt_id: 'p1', execution_generation: 1, command: COMMAND, description: 'delete', remaining_s: 300.5 };
       return send(200, { status: 'waiting_for_approval', pending_controls: [prompt] });
     }
     if (path.startsWith('/v1/runs/')) {
@@ -122,13 +122,18 @@ async function call(name: string, args: Record<string, unknown>) {
 /** What the owner does in the browser: open the page, read it, and press a button of the one open request. */
 async function onPage(kind: 'task' | 'command', shows: string, choice: 'approve' | 'deny'): Promise<void> {
   const url = `http://127.0.0.1:${port}`;
-  const post = (path: string, form: Record<string, string>, cookie = '') =>
-    fetch(url + path, { method: 'POST', redirect: 'manual', headers: { origin: url, cookie }, body: new URLSearchParams(form) });
-  const cookie = (await post('/login', { code: admin('login') })).headers.get('set-cookie')!.split(';')[0]!;
+  const post = (path: string, form: Record<string, string>, session = '') =>
+    fetch(url + path, { method: 'POST', headers: { origin: url, 'x-ramal-owner': session }, body: new URLSearchParams(form) });
+  const { session } = (await (await post('/login', { code: admin('login') })).json()) as { session: string };
   let page = '';
-  await until(`"${shows}" on the page`, async () => (page = await (await fetch(url, { headers: { cookie } })).text()).includes(shows));
-  const id = new RegExp(`value="${kind}">\\s*<input type="hidden" name="id" value="([^"]+)"`).exec(page)![1]!;
-  assert.equal((await post('/decide', { kind, id, choice }, cookie)).status, 303);
+  const look = async () => {
+    const response = await fetch(`${url}/state`, { headers: { 'x-ramal-owner': session } });
+    page = ((await response.json()) as { html: string }).html;
+    return page.includes(shows);
+  };
+  await until(`"${shows}" on the page`, look);
+  const id = new RegExp(`data-kind="${kind}" data-id="([^"]+)"`).exec(page)![1]!;
+  assert.equal((await post('/decide', { kind, id, choice }, session)).status, 200);
 }
 
 before(async () => {
