@@ -393,3 +393,16 @@ func TestABrokenConfigClosesEverything(t *testing.T) {
 		t.Error("the agent is still open")
 	}
 }
+
+func TestAnOldHermesNeverReceivesATask(t *testing.T) {
+	f, h := newFakeHermes(t), newFakeHub(t)
+	h.tasks["t1"] = pendingTask("t1")
+	f.features = object{"run_submission": true}
+	start(t, newTestConnector(t, h, devAgent(f)))
+	time.Sleep(60 * time.Millisecond)
+	if moves := h.movesSoFar(); len(moves) != 0 || f.runs() != 0 {
+		t.Fatalf("a task that could run twice was started: %v", moves)
+	}
+	f.set(func() { f.features["runs_idempotency"] = object{"supported": true} })
+	waitMoves(t, h, "accept", "done")
+}
