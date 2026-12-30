@@ -14,6 +14,7 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 const HERE = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 const HERMES_KEY = 'fake-hermes-key-1234';
 const SESSION_TEXT = 'Two tabs renew the token at the same time.';
+const LONG_ID = `s3-${'x'.repeat(150)}`;
 const TASK_TEXT = 'Fix the login loop (ACME-482).';
 
 let dir: string;
@@ -43,7 +44,7 @@ function startHermes(): Promise<string> {
       const features = { run_submission: true, session_resources: true, runs_idempotency: { supported: true } };
       return send(200, { features });
     }
-    if (path === '/api/sessions') return send(200, { data: [session, { ...session, id: 's2', title: 'Private' }], has_more: false });
+    if (path === '/api/sessions') return send(200, { data: [session, { ...session, id: 's2', title: 'Private' }, { ...session, id: LONG_ID, last_active: 3_000 }, { ...session, id: 's0', last_active: 4_000 }], has_more: false });
     if (path === '/api/sessions/s1') return send(200, { session });
     if (path === '/api/sessions/s1/messages') {
       const data = [{ role: 'assistant', content: SESSION_TEXT, timestamp: 2_000 }];
@@ -128,7 +129,7 @@ before(async () => {
     key_env: 'RAMAL_TEST_KEY',
     tasks_from: ['claude-code'],
     sessions_to: ['claude-code'],
-    shared_sessions: ['s1'],
+    shared_sessions: ['s1', LONG_ID],
   };
   writeFileSync(config, JSON.stringify({ hub: env.RAMAL_HUB, agents: { dev: agent } }));
   await startConnector();
@@ -142,9 +143,10 @@ after(() => {
   rmSync(dir, { recursive: true });
 });
 
-test('read a session, but only the shared one', async () => {
-  const { sessions } = await call('ramal_list_sessions', { agent_id: 'dev' });
-  assert.deepEqual(sessions.map((session: { id: string }) => session.id), ['s1']);
+test('read a session, but only the shared ones, page by page', async () => {
+  const first = await call('ramal_list_sessions', { agent_id: 'dev', limit: 1 });
+  const second = await call('ramal_list_sessions', { agent_id: 'dev', limit: 1, cursor: first.next_cursor });
+  assert.deepEqual([first.sessions[0].id, second.sessions[0].id, second.next_cursor], [LONG_ID, 's1', null]);
   const page = await call('ramal_read_session', { agent_id: 'dev', session_id: 's1' });
   assert.equal(page.messages[0].text, SESSION_TEXT);
   assert.match((await call('ramal_read_session', { agent_id: 'dev', session_id: 's2' })).error, /^session_not_found/);
@@ -185,7 +187,7 @@ test('a second connector with the same token stays out', async () => {
   const other = run(ramal, ['connect'], { HOME: mkdtempSync(join(dir, 'other-')) });
   await until('the refusal', () => /another computer is connected with this token/.test(logs));
   other.kill();
-  assert.equal((await call('ramal_list_sessions', { agent_id: 'dev' })).sessions.length, 1);
+  assert.equal((await call('ramal_list_sessions', { agent_id: 'dev' })).sessions.length, 2);
 });
 
 test('the wait ends when the program that started it closes', async () => {
