@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -149,12 +152,13 @@ func TestRunEndings(t *testing.T) {
 		body object
 		want string
 	}{
-		"failed":      {200, object{"status": "failed", "error": "model down"}, "fail failed: the agent stopped before finishing. Part of the task may have been done.\nmodel down"},
+		"failed":      {200, object{"status": "failed", "error": "model down, key " + testKey}, "fail failed: the agent stopped before finishing. Part of the task may have been done.\nmodel down, key [redacted]"},
 		"cancelled":   {200, object{"status": "cancelled"}, "fail cancelled"},
 		"interrupted": {200, object{"status": "interrupted"}, "fail interrupted"},
 		"unknown":     {200, object{"status": "unknown"}, "fail outcome_unknown"},
 		"lost":        {404, object{"error": object{"code": "run_not_found"}}, "fail outcome_unknown"},
 		"no answer":   {200, object{"status": "completed", "output": ""}, "done The agent finished without"},
+		"blank":       {200, object{"status": "completed", "output": " \n "}, "done The agent finished without"},
 		"too long":    {200, object{"status": "completed", "output": long}, "done éé"},
 	}
 	for name, item := range cases {
@@ -376,6 +380,9 @@ func TestQuestionsFollowTheLocalList(t *testing.T) {
 			t.Errorf("%v lists: %s", who, got)
 		}
 	}
+	if got := text(ask("list_sessions", "claude-code", "dev", questionInput{Limit: 0})["ok"]); !strings.Contains(got, `"id":"s1"`) {
+		t.Errorf("a limit out of range: %s", got)
+	}
 	if got := ask("delete_everything", "claude-code", "dev", read); got["error"] != "internal_error" {
 		t.Errorf("unknown kind: %v", got)
 	}
@@ -385,12 +392,93 @@ func TestQuestionsFollowTheLocalList(t *testing.T) {
 	}
 }
 
-func TestABrokenConfigClosesEverything(t *testing.T) {
+func TestABrokenConfigPausesEverything(t *testing.T) {
 	f, h := newFakeHermes(t), newFakeHub(t)
+	f.status = func(string) (int, object) { return 200, object{"status": "completed", "output": "Done."} }
+	now := time.Now()
+	resumed := pendingTask("t2")
+	resumed.Status, resumed.AcceptedAt = "in_progress", &now
+	h.tasks["t1"], h.tasks["t2"] = pendingTask("t1"), resumed
 	c := newTestConnector(t, h, devAgent(f))
-	c.loadConfig = func() (*Config, error) { return nil, errors.New("broken") }
-	if _, ok := c.agent("dev"); ok {
-		t.Error("the agent is still open")
+	load := c.loadConfig
+	var fixed atomic.Bool
+	c.loadConfig = func() (*Config, error) {
+		if fixed.Load() {
+			return load()
+		}
+		return nil, errors.New("broken")
+	}
+	if _, err := c.look(t.Context(), question{Kind: "list_sessions", AgentID: "dev", From: "claude-code"}); !errors.Is(err, errOffline) {
+		t.Errorf("reading: %v", err)
+	}
+	start(t, c)
+	time.Sleep(60 * time.Millisecond)
+	if moves := h.movesSoFar(); len(moves) != 0 || f.runs() != 0 {
+		t.Fatalf("moved with a broken config: %v", moves)
+	}
+	fixed.Store(true)
+	eventually(t, "both tasks", func() bool { return strings.Count(strings.Join(h.movesSoFar(), "|"), "done Done.") == 2 })
+}
+
+func TestAResumedTaskStillFollowsTheLocalList(t *testing.T) {
+	f, h := newFakeHermes(t), newFakeHub(t)
+	now := time.Now()
+	item := pendingTask("t1")
+	item.Status, item.AcceptedAt = "in_progress", &now
+	h.tasks["t1"] = item
+	agent := devAgent(f)
+	agent.TasksFrom = nil
+	start(t, newTestConnector(t, h, agent))
+	waitMoves(t, h, "fail outcome_unknown")
+	if f.runs() != 0 {
+		t.Error("it ran")
+	}
+}
+
+func TestARefusedResultStillEndsTheTask(t *testing.T) {
+	f, h := newFakeHermes(t), newFakeHub(t)
+	h.tasks["t1"], h.noResults = pendingTask("t1"), true
+	start(t, newTestConnector(t, h, devAgent(f)))
+	waitMoves(t, h, "accept", "fail the task ended, but")
+}
+
+func TestManyWaitingTasksDoNotOverflow(t *testing.T) {
+	f, h := newFakeHermes(t), newFakeHub(t)
+	f.Close()
+	for i := range 6 {
+		id := fmt.Sprintf("t%d", i)
+		h.tasks[id] = pendingTask(id)
+	}
+	c := newTestConnector(t, h, devAgent(f))
+	c.maxHeld = 4
+	start(t, c)
+	time.Sleep(100 * time.Millisecond)
+	h.set(func() {
+		if h.mostHeld != 4 {
+			t.Errorf("held %d tasks", h.mostHeld)
+		}
+	})
+}
+
+func TestTheHubTokenDoesNotFollowRedirects(t *testing.T) {
+	h := newFakeHub(t)
+	redirecting := httptest.NewServer(http.RedirectHandler(h.URL+"/wait", http.StatusTemporaryRedirect))
+	defer redirecting.Close()
+	if _, err := newHubClient(redirecting.URL, "rml_test").wait(t.Context()); err == nil || h.polls != 0 {
+		t.Errorf("followed a redirect: %v", err)
+	}
+}
+
+func TestComputerIDIsKept(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	first, err := computerID()
+	again, _ := computerID()
+	if err != nil || !computerIDPattern.MatchString(first) || again != first {
+		t.Errorf("got %q then %q, %v", first, again, err)
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	if other, _ := computerID(); other == first {
+		t.Error("two computers have the same id")
 	}
 }
 

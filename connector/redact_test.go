@@ -25,11 +25,18 @@ func TestRedactHidesKnownKeyFormats(t *testing.T) {
 		if got := redact("before " + secret + " after"); got != "before [redacted] after" {
 			t.Errorf("%.8s…: got %q", secret, got)
 		}
+		for _, before := range []string{`{"output":"a\n`, `\t`, `\r\n`, `\u001b[32m`, "\x1b[32m", `\"`, `=`} {
+			if got := redact(before + secret + `\n"}`); got != before+`[redacted]\n"}` {
+				t.Errorf("%.8s… after %q: got %q", secret, before, got)
+			}
+		}
 	}
 	cases := map[string]string{
 		"Authorization: Bearer abcdefghijklmnop1234":                              "Authorization: Bearer [redacted]",
 		"postgres://app:hunter2hunter2@db.local/x":                                "postgres://app:[redacted]@db.local/x",
 		`DB_PASSWORD="correct-horse"`:                                             `DB_PASSWORD="[redacted]"`,
+		`\nBearer abcdefghijklmnop1234`:                                           `\nBearer [redacted]`,
+		`{\"password\": \"correct-horse\"}`:                                       `{\"password\": \"[redacted]"}`,
 		`{"api_key": "abcdefgh12345"}`:                                            `{"api_key": "[redacted]"}`,
 		"-----BEGIN RSA PRIVATE KEY-----\nMII\n-----END RSA PRIVATE KEY-----\nok": "[redacted]\nok",
 		"-----BEGIN PRIVATE KEY-----\nMII":                                        "[redacted]",

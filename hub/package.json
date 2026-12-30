@@ -9,10 +9,10 @@
     "node": ">=24.15.0"
   },
   "scripts": {
-    "test": "node --test \"test/*.test.ts\"",
+    "test": "node --test --test-timeout=30000 \"test/*.test.ts\"",
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm test",
-    "e2e": "node --test \"e2e/*.test.ts\"",
+    "e2e": "node --test --test-timeout=30000 \"e2e/*.test.ts\"",
     "start": "node src/main.ts",
     "admin": "node src/admin.ts",
     "demo": "node src/demo.ts",

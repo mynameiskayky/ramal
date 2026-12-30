@@ -80,7 +80,7 @@ func TestListSessionsReadsEveryPageOnce(t *testing.T) {
 	for i := range 450 {
 		f.add(fmt.Sprintf("s%d", i), "x", 10_000-i)
 	}
-	f.sessions[449]["pinned"] = true
+	f.sessions[449]["pinned"], f.sessions[3]["pinned"] = true, true
 	local := newHermes(devAgent(f), testKey)
 	all, err := local.allSessions(context.Background(), func(hermesSession) bool { return true })
 	if err != nil || len(all) != 450 || all[0].ID != "s0" || all[449].ID != "s449" {

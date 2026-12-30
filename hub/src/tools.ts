@@ -18,7 +18,7 @@ const id = z.string().min(1).max(200);
 const agentId = id.describe('Agent id, such as "reviewer". The name your user gave is usually the id.');
 const taskId = id.describe('Task id, as given by ramal_send_task or ramal_check_inbox');
 const limit = z.number().int().min(1).max(50).default(20);
-const cursor = id.optional().describe('next_cursor from the previous page');
+const cursor = z.string().min(1).max(2_000).optional().describe('next_cursor from the previous page');
 const text = z.string().min(1).max(20_000).regex(/\S/, 'must not be blank');
 const date = z.union([z.iso.date(), z.iso.datetime({ offset: true })]).optional();
 const status = z.enum(TASK_STATUSES);
@@ -211,7 +211,7 @@ export function registerTools(server: McpServer, services: HubServices, me: stri
         notice,
         to_do: z.array(inboxItem).describe('Tasks you received and have not finished, oldest first'),
         more_to_do: z.boolean().describe('true when there are more tasks to do than the limit shows'),
-        results: z.array(inboxItem).describe('Tasks you sent that finished in the last 24 hours, newest first'),
+        results: z.array(inboxItem).describe('Tasks you sent that finished in the last 24 hours or that you have not seen yet, newest first'),
         more_results: z.boolean().describe('true when there are more results than the limit shows'),
       }),
     },

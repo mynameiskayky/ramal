@@ -79,8 +79,10 @@ export class Agents {
     this.#sql.run('INSERT OR IGNORE INTO links (from_agent, to_agent) VALUES (?, ?)', from, to);
   }
 
-  deny(from: string, to: string): void {
-    this.#sql.run('DELETE FROM links WHERE from_agent = ? AND to_agent = ?', from, to);
+  /** Returns false when there was nothing to take back. */
+  deny(from: string, to: string): boolean {
+    const query = 'DELETE FROM links WHERE from_agent = ? AND to_agent = ? RETURNING from_agent';
+    return this.#sql.run(query, from, to).length > 0;
   }
 
   visibleTo(id: string): Agent[] {

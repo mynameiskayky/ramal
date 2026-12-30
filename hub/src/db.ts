@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   accepted_at INTEGER,
   accepted_by TEXT,
   receiver_notified INTEGER NOT NULL DEFAULT 0,
-  sender_notified INTEGER NOT NULL DEFAULT 0
+  sender_notified INTEGER NOT NULL DEFAULT 0 -- 0: new result, 1: announced, 2: read
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS task_keys (

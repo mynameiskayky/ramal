@@ -89,7 +89,13 @@ func (f *fakeHermes) list(w http.ResponseWriter, r *http.Request) {
 			data = append(data, session)
 		}
 	}
-	reply(w, 200, object{"data": data, "has_more": end < len(f.sessions)})
+	windowed := 0
+	for _, session := range data {
+		if session["pinned"] != true {
+			windowed++
+		}
+	}
+	reply(w, 200, object{"data": data, "has_more": windowed >= limit}) // the same count Hermes makes
 }
 
 func (f *fakeHermes) session(w http.ResponseWriter, r *http.Request) {
@@ -181,6 +187,8 @@ type fakeHub struct {
 	refuse    int
 	polls     int
 	news      []waitReply
+	mostHeld  int
+	noResults bool // refuses every "done"
 }
 
 func newFakeHub(t *testing.T) *fakeHub {
@@ -204,11 +212,12 @@ func (h *fakeHub) serve(w http.ResponseWriter, r *http.Request) {
 		h.polls++
 		var call pollCall
 		_ = json.NewDecoder(r.Body).Decode(&call)
+		h.mostHeld = max(h.mostHeld, len(call.Busy))
 		busy := strings.Join(call.Busy, ",")
 		answer := pollReply{Requests: h.questions, Tasks: []task{}}
 		h.questions = nil
 		for id, item := range h.tasks {
-			if (item.Status == "pending" || item.Status == "in_progress") && !strings.Contains(busy, id) {
+			if (item.Status == "pending" || item.Status == "in_progress") && !strings.Contains(busy, id) && len(answer.Tasks) < call.Room {
 				answer.Tasks = append(answer.Tasks, *item)
 			}
 		}
@@ -230,7 +239,7 @@ func (h *fakeHub) serve(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&call)
 		item := h.tasks[call.TaskID]
 		next := map[string]string{"pending accept": "in_progress", "in_progress done": "done", "in_progress fail": "failed"}[item.Status+" "+call.Action]
-		if next == "" {
+		if next == "" || (h.noResults && call.Action == "done") {
 			reply(w, 409, object{"error": object{"code": "invalid_transition", "message": "no"}})
 			return
 		}
@@ -262,7 +271,9 @@ func devAgent(f *fakeHermes) Agent {
 func newTestConnector(t *testing.T, h *fakeHub, agent Agent) *connector {
 	t.Setenv("TEST_HERMES_KEY", testKey)
 	config := &Config{Hub: h.URL, Agents: map[string]Agent{"dev": agent}}
-	c := newConnector(newHubClient(h.URL, "rmc_test"), func() (*Config, error) { return config, nil }, log.New(io.Discard, "", 0))
+	hub := newHubClient(h.URL, "rmc_test")
+	hub.computer = strings.Repeat("a", 32)
+	c := newConnector(hub, func() (*Config, error) { return config, nil }, log.New(io.Discard, "", 0))
 	c.minBackoff, c.maxBackoff, c.runPoll = 5*time.Millisecond, 20*time.Millisecond, 5*time.Millisecond
 	return c
 }

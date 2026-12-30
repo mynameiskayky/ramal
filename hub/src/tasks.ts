@@ -116,7 +116,7 @@ export class Tasks {
       limit + 1,
     );
     const results = this.#sql.run(
-      `SELECT * FROM tasks WHERE from_agent = ? AND status IN ('done', 'failed') AND updated_at >= ?
+      `SELECT * FROM tasks WHERE from_agent = ? AND status IN ('done', 'failed') AND (updated_at >= ? OR sender_notified < 2)
        ORDER BY updated_at DESC, rowid DESC LIMIT ?`,
       agent,
       this.#now() - RESULTS_WINDOW_MS,
@@ -148,25 +148,30 @@ export class Tasks {
     return news.to_do + news.results > 0 ? news : undefined;
   }
 
-  /** What a connector should be working on: new tasks, and the ones it had accepted before it stopped. */
-  forConnector(connector: string, busy: string[]): Task[] {
+  /**
+   * What a connector should be working on: new tasks, and the ones this computer had accepted before it
+   * stopped. Another computer never gets those, because it could not tell that they already ran.
+   */
+  forConnector(connector: string, instance: string, busy: string[], room: number): Task[] {
     return this.#sql
       .run(
         `SELECT t.* FROM tasks t JOIN agents a ON a.id = t.to_agent
          WHERE a.connector_id = ?
-           AND (t.status = 'pending' OR (t.status = 'in_progress' AND t.accepted_by = 'connector'))
+           AND (t.status = 'pending' OR (t.status = 'in_progress' AND t.accepted_by = ?))
            AND t.id NOT IN (SELECT value FROM json_each(?))
-         ORDER BY t.created_at, t.rowid LIMIT 20`,
+         ORDER BY t.created_at, t.rowid LIMIT ?`,
         connector,
+        instance,
         JSON.stringify(busy),
+        room,
       )
       .map(toTask);
   }
 
-  updateAsConnector(connector: string, id: string, input: UpdateInput): Task {
+  updateAsConnector(connector: string, instance: string, id: string, input: UpdateInput): Task {
     const task = this.#find(id);
     if (!task || this.#agents.connectorOf(task.to) !== connector) throw notFound(id);
-    return this.#update(task, input, 'connector');
+    return this.#update(task, input, instance);
   }
 
   update(agent: string, id: string, input: UpdateInput): Task {
@@ -177,7 +182,26 @@ export class Tasks {
     return this.#update(task, input, 'agent');
   }
 
-  #update(task: Task, input: UpdateInput, by: 'agent' | 'connector'): Task {
+  /** For when `from` loses access: what did not start will not start. Without `to`, covers every receiver. */
+  cancelWaiting(from: string, to: string | null = null): { cancelled: number; running: number } {
+    const [row] = this.#sql.run(
+      `SELECT COUNT(*) AS total FROM tasks
+       WHERE from_agent = ? AND to_agent = COALESCE(?, to_agent) AND status = 'in_progress'`,
+      from,
+      to,
+    );
+    const cancelled = this.#sql.run(
+      `UPDATE tasks SET status = 'failed', updated_at = ?,
+         result = 'cancelled: the access used to send this task was taken back before it started. Nothing was done.'
+       WHERE from_agent = ? AND to_agent = COALESCE(?, to_agent) AND status = 'pending' RETURNING id`,
+      this.#now(),
+      from,
+      to,
+    ).length;
+    return { cancelled, running: Number(row!.total) };
+  }
+
+  #update(task: Task, input: UpdateInput, by: string): Task {
     const accepting = input.action === 'accept';
     const text = input.text?.trim() ? input.text : null;
     if (!accepting && text === null) {
@@ -190,8 +214,8 @@ export class Tasks {
     const now = this.#now();
     const [row] = accepting
       ? this.#sql.run(
-          `UPDATE tasks SET status = 'in_progress', accepted_by = ?, accepted_at = ?, updated_at = ?,
-             receiver_notified = 1 WHERE id = ? AND status = 'pending' RETURNING *`,
+          `UPDATE tasks SET status = 'in_progress', accepted_by = ?, accepted_at = ?, updated_at = ?
+           WHERE id = ? AND status = 'pending' RETURNING *`,
           by,
           now,
           now,
@@ -222,7 +246,7 @@ export class Tasks {
     for (const { id, from, status } of tasks) {
       const ended = status === 'done' || status === 'failed';
       if (from !== viewer) this.#sql.run('UPDATE tasks SET receiver_notified = 1 WHERE id = ?', id);
-      else if (ended) this.#sql.run('UPDATE tasks SET sender_notified = 1 WHERE id = ?', id);
+      else if (ended) this.#sql.run('UPDATE tasks SET sender_notified = 2 WHERE id = ?', id);
     }
   }
 

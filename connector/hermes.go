@@ -152,23 +152,25 @@ func isoTime(seconds float64) string {
 
 // allSessions reads every session of the profile that passes keep, newest first.
 func (h *hermes) allSessions(ctx context.Context, keep func(hermesSession) bool) ([]hermesSession, error) {
-	found := map[string]hermesSession{}
+	found, seen := map[string]hermesSession{}, map[string]bool{}
 	for page := range maxHermesPages {
 		var reply struct {
-			Data    []hermesSession `json:"data"`
-			HasMore bool            `json:"has_more"`
+			Data []hermesSession `json:"data"`
 		}
 		path := fmt.Sprintf("/api/sessions?limit=%d&offset=%d", hermesPageSize, page*hermesPageSize)
 		if err := h.call(ctx, http.MethodGet, path, nil, nil, &reply); err != nil {
 			return nil, offline(err)
 		}
+		before := len(seen)
 		for _, session := range reply.Data {
+			seen[session.ID] = true
 			// Pinned sessions come back on every page, so the map also removes repeats.
 			if !session.private() && keep(session) {
 				found[session.ID] = session
 			}
 		}
-		if !reply.HasMore {
+		// Hermes also has a has_more, but it says false too early when a session is pinned.
+		if len(reply.Data) < hermesPageSize || len(seen) == before {
 			break
 		}
 	}

@@ -66,8 +66,8 @@ function startHermes(): Promise<string> {
 const admin = (...args: string[]) =>
   execFileSync(process.execPath, [HERE('../src/admin.ts'), ...args], { env: { ...process.env, ...env }, encoding: 'utf8' }).trim();
 
-function run(command: string, args: string[]): ChildProcess {
-  const child = spawn(command, args, { env: { ...process.env, ...env }, stdio: ['pipe', 'pipe', 'pipe'] });
+function run(command: string, args: string[], extra = {}): ChildProcess {
+  const child = spawn(command, args, { env: { ...process.env, ...env, ...extra }, stdio: ['pipe', 'pipe', 'pipe'] });
   child.stdout!.on('data', (data) => (logs += data));
   child.stderr!.on('data', (data) => (logs += data));
   return child;
@@ -176,6 +176,16 @@ test('a task survives a killed connector and a restarted hub, runs once, and wak
   assert.deepEqual([task.status, task.result], ['done', 'Fixed.']);
   assert.equal(runs.size, 1);
   assert.match([...runs.values()][0]!.input, /ACME-482/);
+});
+
+test('a second connector with the same token stays out', async () => {
+  const twin = run(ramal, ['connect']);
+  assert.equal((await once(twin, 'exit'))[0], 1);
+  assert.match(logs, /already running on this computer/);
+  const other = run(ramal, ['connect'], { HOME: mkdtempSync(join(dir, 'other-')) });
+  await until('the refusal', () => /another computer is connected with this token/.test(logs));
+  other.kill();
+  assert.equal((await call('ramal_list_sessions', { agent_id: 'dev' })).sessions.length, 1);
 });
 
 test('the wait ends when the program that started it closes', async () => {

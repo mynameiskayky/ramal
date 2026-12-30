@@ -48,7 +48,11 @@ func waitForNews(ctx context.Context, stdin io.Reader, stderr io.Writer) int {
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go endWithParent(ctx, cancel)
+	go func() {
+		// When Claude Code closes, no process is left behind.
+		waitForParent(ctx)
+		cancel()
+	}()
 
 	client := newHubClient(hub, token)
 	for ctx.Err() == nil {
@@ -94,22 +98,4 @@ func lockPath(session string) string {
 	_ = os.MkdirAll(dir, 0o700)
 	name := sha256.Sum256([]byte(session))
 	return filepath.Join(dir, fmt.Sprintf("wait-%x.lock", name[:8]))
-}
-
-// endWithParent stops the wait when Claude Code closes, so no process is left behind.
-func endWithParent(ctx context.Context, cancel context.CancelFunc) {
-	parent := os.Getppid()
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if os.Getppid() != parent {
-				cancel()
-				return
-			}
-		}
-	}
 }

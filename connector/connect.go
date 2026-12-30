@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -16,6 +17,10 @@ const (
 	// Hermes remembers a key for 24 hours. After that, repeating it could run the task twice.
 	resumeWindow = 23 * time.Hour
 	tasksAtOnce  = 2
+	// The hub accepts at most 1,000 held tasks and hands over at most 20 at a time.
+	maxHeldTasks = 1_000
+	maxNewTasks  = 20
+	maxPageItems = 50
 )
 
 type connector struct {
@@ -26,6 +31,7 @@ type connector struct {
 	minBackoff time.Duration
 	maxBackoff time.Duration
 	runPoll    time.Duration
+	maxHeld    int
 
 	mu    sync.Mutex
 	busy  map[string]bool
@@ -36,7 +42,7 @@ type connector struct {
 func newConnector(hub *hubClient, loadConfig func() (*Config, error), logger *log.Logger) *connector {
 	return &connector{
 		hub: hub, loadConfig: loadConfig, log: logger,
-		minBackoff: time.Second, maxBackoff: 30 * time.Second, runPoll: 2 * time.Second,
+		minBackoff: time.Second, maxBackoff: 30 * time.Second, runPoll: 2 * time.Second, maxHeld: maxHeldTasks,
 		busy: map[string]bool{}, slots: map[string]chan struct{}{},
 	}
 }
@@ -64,11 +70,15 @@ func (c *connector) run(ctx context.Context) error {
 			connected = true
 		}
 		started := time.Now()
-		reply, err := c.hub.poll(ctx, c.holding())
+		held := c.holding()
+		reply, err := c.hub.poll(ctx, held, min(maxNewTasks, max(0, c.maxHeld-len(held))))
 		if isFatal(err) {
 			return err
 		}
 		if err != nil {
+			if ctx.Err() == nil {
+				c.log.Printf("lost the hub, trying again: %v", err)
+			}
 			connected = false
 			delay = c.pause(ctx, delay)
 			continue
@@ -140,14 +150,15 @@ func (c *connector) slot(agent string) chan struct{} {
 }
 
 // agent reads the config again every time, so taking someone off the list works at once.
-func (c *connector) agent(id string) (Agent, bool) {
+// An error means the config is broken for now, which is not the same as "not on the list".
+func (c *connector) agent(id string) (agent Agent, listed bool, err error) {
 	config, err := c.loadConfig()
 	if err != nil {
-		c.log.Printf("refusing everything until the config is fixed: %v", err)
-		return Agent{}, false
+		c.log.Printf("nothing is read and no task starts until the config is fixed: %v", err)
+		return Agent{}, false, err
 	}
-	agent, ok := config.Agents[id]
-	return agent, ok
+	agent, listed = config.Agents[id]
+	return agent, listed, nil
 }
 
 func openHermes(agent Agent) *hermes { return newHermes(agent, os.Getenv(agent.KeyEnv)) }
@@ -179,8 +190,12 @@ func (c *connector) answer(ctx context.Context, item question) {
 }
 
 func (c *connector) look(ctx context.Context, item question) (any, error) {
-	agent, ok := c.agent(item.AgentID)
+	agent, ok, err := c.agent(item.AgentID)
+	if err != nil {
+		return nil, offline(err)
+	}
 	shown := ok && agent.showsSessionsTo(item.From)
+	item.Input.Limit = min(max(item.Input.Limit, 1), maxPageItems)
 	switch item.Kind {
 	case "list_sessions":
 		if !shown {
@@ -221,7 +236,10 @@ func (c *connector) work(ctx context.Context, item task) {
 	if wasCut {
 		text += "\n[cut: the result was too long]"
 	}
-	c.move(ctx, item, action, text)
+	if !c.move(ctx, item, action, text) && action == "done" {
+		// Without this the task would come back forever. If it had already ended, this changes nothing.
+		c.move(ctx, item, "fail", "the task ended, but the hub refused its result. Look for the answer in the agent itself.")
+	}
 }
 
 // accept waits until Hermes is ready, so a task only leaves the queue when it can start.
@@ -229,8 +247,8 @@ func (c *connector) accept(ctx context.Context, item task) bool {
 	delay := c.minBackoff
 	warned := false
 	for ctx.Err() == nil {
-		agent, ok := c.agent(item.AgentID)
-		if !ok || !agent.acceptsTasksFrom(item.From) {
+		agent, ok, err := c.agent(item.AgentID)
+		if err == nil && (!ok || !agent.acceptsTasksFrom(item.From)) {
 			if c.move(ctx, item, "accept", "") {
 				c.move(ctx, item, "fail", fmt.Sprintf(
 					"refused: %q does not accept tasks from %q. Nothing was done. Tell your user: this is set in the connector config on that computer.",
@@ -238,9 +256,12 @@ func (c *connector) accept(ctx context.Context, item task) bool {
 			}
 			return false
 		}
-		features, err := openHermes(agent).check(ctx)
-		if err == nil && !features.RunsIdempotency.Supported {
-			err = errNoIdempotency
+		if err == nil {
+			var features hermesFeatures
+			features, err = openHermes(agent).check(ctx)
+			if err == nil && !features.RunsIdempotency.Supported {
+				err = errNoIdempotency
+			}
 		}
 		if err == nil {
 			return c.move(ctx, item, "accept", "")
@@ -262,16 +283,20 @@ const unknownOutcome = "outcome_unknown: this task may or may not have been done
 // deliver starts the run, or finds the one already started, and follows it to the end.
 // It returns the final action and text for the hub, or "" when the connector is stopping.
 func (c *connector) deliver(ctx context.Context, item task) (action, text string) {
-	agent, ok := c.agent(item.AgentID)
-	if !ok || !agent.acceptsTasksFrom(item.From) {
-		return "fail", unknownOutcome
-	}
-	local := openHermes(agent)
 	delay := c.minBackoff
 	for ctx.Err() == nil {
 		if item.AcceptedAt == nil || time.Since(*item.AcceptedAt) > resumeWindow {
 			return "fail", unknownOutcome
 		}
+		agent, ok, err := c.agent(item.AgentID)
+		if err != nil {
+			delay = c.pause(ctx, delay)
+			continue
+		}
+		if !ok || !agent.acceptsTasksFrom(item.From) {
+			return "fail", unknownOutcome
+		}
+		local := openHermes(agent)
 		runID, err := local.startRun(ctx, "ramal-"+item.TaskID, prompt(item))
 		if err == nil {
 			c.log.Printf("task %s from %s is run %s of %s", item.TaskID, item.From, runID, item.AgentID)
@@ -311,7 +336,7 @@ func (c *connector) follow(ctx context.Context, local *hermes, item task, runID 
 		output := redact(run.Output, local.key)
 		switch run.Status {
 		case "completed":
-			if charCount(output) == 0 {
+			if strings.TrimSpace(output) == "" {
 				output = "The agent finished without writing an answer."
 			}
 			return "done", output

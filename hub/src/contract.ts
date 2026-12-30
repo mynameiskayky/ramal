@@ -8,6 +8,8 @@ const contract = z.literal(CONTRACT);
 const id = z.string().min(1).max(200);
 const nextCursor = z.string().min(1).max(2_000).nullable();
 const time = z.iso.datetime();
+/** Names one computer. It stays the same when the connector restarts. */
+const instance = z.string().regex(/^[0-9a-f]{32}$/);
 
 const session = z.object({
   id,
@@ -47,14 +49,15 @@ export type AnswerError = (typeof ANSWER_ERRORS)[number];
 
 export const requests = {
   hello: z.strictObject({ contract }),
-  /** `busy`: tasks this connector already holds, so the hub does not hand them over again. */
-  poll: z.strictObject({ contract, busy: z.array(id).max(1_000) }),
+  /** `busy`: tasks this connector already holds, so they are not handed over again. `room`: how many more it takes. */
+  poll: z.strictObject({ contract, instance, busy: z.array(id).max(1_000), room: z.number().int().min(0).max(20) }),
   answer: z.union([
     z.strictObject({ contract, request_id: id, ok: z.unknown() }),
     z.strictObject({ contract, request_id: id, error: z.enum(ANSWER_ERRORS) }),
   ]),
   task: z.strictObject({
     contract,
+    instance,
     task_id: id,
     action: z.enum(['accept', 'done', 'fail']),
     text: z.string().max(20_000).optional(),

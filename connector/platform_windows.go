@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"syscall"
 )
@@ -18,4 +19,12 @@ func tryLock(path string) *os.File {
 		return nil
 	}
 	return os.NewFile(uintptr(handle), path)
+}
+
+// waitForParent returns when the program that started this one ends. Windows keeps the old
+// parent id after that, so asking for the id again would not tell.
+func waitForParent(context.Context) {
+	if parent, err := os.FindProcess(os.Getppid()); err == nil {
+		_, _ = parent.Wait()
+	}
 }

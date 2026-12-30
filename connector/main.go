@@ -85,9 +85,20 @@ func connect(ctx context.Context, stderr io.Writer) error {
 			return fmt.Errorf("agent %q: %s is empty. It must hold the API_SERVER_KEY of that Hermes profile", id, agent.KeyEnv)
 		}
 	}
+	computer, err := computerID()
+	if err != nil {
+		return err
+	}
+	lock, err := lockConnector(token)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	hub := newHubClient(config.Hub, token)
+	hub.computer = computer
 	logger := log.New(stderr, "ramal: ", log.LstdFlags)
 	load := func() (*Config, error) { return loadConfig(path) }
-	return newConnector(newHubClient(config.Hub, token), load, logger).run(ctx)
+	return newConnector(hub, load, logger).run(ctx)
 }
 
 func findAgent(id string) (*Config, Agent, error) {

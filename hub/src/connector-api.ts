@@ -46,19 +46,28 @@ export function createConnectorApi(services: ApiServices) {
     run: (
       caller: string,
       body: z.output<(typeof requests)[Name]>,
-      signal: AbortSignal,
+      call: { signal: AbortSignal; requireAccess: () => void },
     ) => z.input<(typeof responses)[Name]> | Promise<z.input<(typeof responses)[Name]>>,
   ) {
     return async (request: Request): Promise<Response> => {
       const token = /^Bearer (\S+)$/i.exec(request.headers.get('authorization') ?? '')?.[1];
       const caller = token === undefined ? null : authenticate(token);
-      if (caller === null) throw new HttpError(401, 'unauthorized', 'This token is wrong or was revoked.');
+      // A call can stay open for a while, so it asks again before it hands anything over.
+      const requireAccess = () => {
+        if (token === undefined || caller === null || authenticate(token) !== caller) {
+          throw new HttpError(401, 'unauthorized', 'This token is wrong or was revoked.');
+        }
+      };
+      requireAccess();
       if (request.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'Use POST.');
       const body = await readJson(request);
       requireContract(body);
       const parsed = requests[name].safeParse(body);
       if (!parsed.success) throw new HttpError(400, 'invalid_request', `This is not a valid "${name}" call.`);
-      const answer = await run(caller, parsed.data as z.output<(typeof requests)[Name]>, request.signal);
+      const answer = await run(caller!, parsed.data as z.output<(typeof requests)[Name]>, {
+        signal: request.signal,
+        requireAccess,
+      });
       return Response.json(responses[name].parse(answer));
     };
   }
@@ -74,9 +83,14 @@ export function createConnectorApi(services: ApiServices) {
     ],
     [
       '/connector/poll',
-      route('poll', asConnector, async (connector, { busy }, signal) => {
+      route('poll', asConnector, async (connector, { instance, busy, room }, { signal, requireAccess }) => {
+        relay.requireOneComputer(connector, instance);
         const look = () => {
-          const found = { requests: relay.take(connector), tasks: tasks.forConnector(connector, busy).map(toJob) };
+          requireAccess();
+          const found = {
+            requests: relay.take(connector),
+            tasks: tasks.forConnector(connector, instance, busy, room).map(toJob),
+          };
           return found.requests.length + found.tasks.length > 0 ? found : undefined;
         };
         const found = await relay.connected(connector, signal, () => bell.until(look, pollMs, signal));
@@ -91,15 +105,19 @@ export function createConnectorApi(services: ApiServices) {
     ],
     [
       '/connector/task',
-      route('task', asConnector, (connector, { task_id, action, text }) => {
-        const { id, status } = tasks.updateAsConnector(connector, task_id, { action, text });
+      route('task', asConnector, (connector, { instance, task_id, action, text }) => {
+        const { id, status } = tasks.updateAsConnector(connector, instance, task_id, { action, text });
         return { task_id: id, status };
       }),
     ],
     [
       '/wait',
-      route('wait', asAgent, async (agent, _, signal) => {
-        const news = await bell.until(() => tasks.takeNews(agent), pollMs, signal);
+      route('wait', asAgent, async (agent, _, { signal, requireAccess }) => {
+        const look = () => {
+          requireAccess();
+          return tasks.takeNews(agent);
+        };
+        const news = await bell.until(look, pollMs, signal);
         return news ?? { to_do: 0, results: 0 };
       }),
     ],

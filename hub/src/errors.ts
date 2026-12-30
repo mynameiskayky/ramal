@@ -1,6 +1,7 @@
 export type ErrorCode =
   | 'agent_not_found'
   | 'agent_offline'
+  | 'already_connected'
   | 'not_supported'
   | 'session_not_found'
   | 'task_not_found'

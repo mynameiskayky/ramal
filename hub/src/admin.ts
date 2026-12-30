@@ -4,6 +4,7 @@ import { Agents, type Capability } from './agents.ts';
 import { Connectors } from './connectors.ts';
 import { openSqlite, type Sql } from './db.ts';
 import { HubError } from './errors.ts';
+import { Tasks } from './tasks.ts';
 
 const USAGE = `Usage: npm run -s admin -- <command>
 
@@ -13,11 +14,11 @@ const USAGE = `Usage: npm run -s admin -- <command>
 
   agent add <id> --description <text> [--receives] [--shares] [--connector <id>]
                             create an agent and print its token
-  agent renew <id>          replace its token
-  agent revoke <id>         its token stops working
+  agent renew <id>          replace its token. If it leaked, revoke first
+  agent revoke <id>         its token stops working and its waiting tasks are cancelled
 
   allow <from> <to> [--both]   let one agent see and reach another
-  deny <from> <to> [--both]    take that back
+  deny <from> <to> [--both]    take that back and cancel its waiting tasks
   list                         show agents, connectors and who reaches whom
 
 The database is the file in RAMAL_DB, or ramal.sqlite in this folder.`;
@@ -52,6 +53,7 @@ function run(sql: Sql, argv: string[]): string {
   });
   const agents = new Agents(sql);
   const connectors = new Connectors(sql);
+  const tasks = new Tasks(sql, agents);
   const [first, second, third, ...extra] = positionals;
   const usage = new HubError('invalid_input', `I do not know this command.\n\n${USAGE}`);
   if (extra.length) throw usage;
@@ -60,10 +62,17 @@ function run(sql: Sql, argv: string[]): string {
 
   if ((first === 'allow' || first === 'deny') && second && third) {
     const pairs = values.both ? [[second, third], [third, second]] : [[second, third]];
-    sql.transaction(() => {
-      for (const [from, to] of pairs) agents[first](from!, to!);
+    return sql.transaction(() => {
+      if (first === 'allow') {
+        for (const [from, to] of pairs) agents.allow(from!, to!);
+        return '';
+      }
+      const removed = pairs.filter(([from, to]) => agents.deny(from!, to!));
+      if (!removed.length) {
+        throw new HubError('invalid_input', `"${second}" could not reach "${third}", so nothing changed. See the ids with: list`);
+      }
+      return describe(removed.map(([from, to]) => tasks.cancelWaiting(from!, to)));
     });
-    return '';
   }
 
   if (first === 'connector' && third) {
@@ -74,7 +83,12 @@ function run(sql: Sql, argv: string[]): string {
 
   if (first === 'agent' && third) {
     if (second === 'renew') return agents.renew(third);
-    if (second === 'revoke') return agents.revoke(third), '';
+    if (second === 'revoke') {
+      return sql.transaction(() => {
+        agents.revoke(third);
+        return describe([tasks.cancelWaiting(third)]);
+      });
+    }
     if (second === 'add') {
       const { description, connector = null } = values;
       if (!description) throw new HubError('invalid_input', 'an agent needs --description, so others know what it does.');
@@ -88,6 +102,15 @@ function run(sql: Sql, argv: string[]): string {
     }
   }
   throw usage;
+}
+
+function describe(parts: { cancelled: number; running: number }[]): string {
+  const cancelled = parts.reduce((sum, part) => sum + part.cancelled, 0);
+  const running = parts.reduce((sum, part) => sum + part.running, 0);
+  const lines: string[] = [];
+  if (cancelled) lines.push(`Waiting tasks cancelled: ${cancelled}.`);
+  if (running) lines.push(`Tasks that had already started: ${running}. They were NOT stopped. Stop them in the agent itself.`);
+  return lines.join('\n');
 }
 
 function list(sql: Sql, agents: Agents, connectors: Connectors): string {

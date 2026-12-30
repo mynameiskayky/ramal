@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { Agents } from '../src/agents.ts';
 import { Connectors } from '../src/connectors.ts';
 import { openSqlite } from '../src/db.ts';
+import { Tasks } from '../src/tasks.ts';
 
 const ADMIN = fileURLToPath(new URL('../src/admin.ts', import.meta.url));
 
@@ -85,6 +87,7 @@ test('mistakes are one clear message on stderr and exit code 1', () => {
     [['agent', 'revoke', 'ghost'], /no agent "ghost"/],
     [['connector', 'revoke', 'ghost'], /no connector "ghost"/],
     [['allow', 'dev', 'ghost'], /no agent "ghost"/],
+    [['deny', 'dev', 'ghost'], /nothing changed/],
     [['agent', 'add', 'other', '--descripton', 'x'], /descripton/],
     [[], /Usage/],
     [['agent', 'add', 'a1', 'a2', 'a3', '--description', 'x'], /Usage/],
@@ -95,4 +98,36 @@ test('mistakes are one clear message on stderr and exit code 1', () => {
     assert.match(stderr, expected);
     assert.doesNotMatch(stderr, /^\s+at /m, args.join(' '));
   }
+});
+
+test('losing access cancels what is waiting, and says what is already running', () => {
+  for (const id of ['me', 'dev', 'ops']) admin('agent', 'add', id, '--description', 'x', '--receives');
+  for (const to of ['dev', 'ops']) admin('allow', 'me', to, '--both');
+  const sql = openSqlite(path);
+  const tasks = new Tasks(sql, new Agents(sql));
+  const send = (from: string, to: string, text: string) => tasks.send(from, { to, text }).task.id;
+  const status = (id: string) => tasks.get('me', id).status;
+  const running = send('me', 'dev', 'running');
+  tasks.update('dev', running, { action: 'accept' });
+  const [toDev, toOps, fromDev] = [send('me', 'dev', 'a'), send('me', 'ops', 'b'), send('dev', 'me', 'c')];
+
+  const denied = admin('deny', 'me', 'dev');
+  assert.match(denied.stdout, /cancelled: 1\.\n.*already started: 1\. They were NOT stopped/);
+  assert.deepEqual([toDev, toOps, fromDev, running].map(status), ['failed', 'pending', 'pending', 'in_progress']);
+  assert.match(tasks.get('me', toDev).result!, /^cancelled: .*Nothing was done/);
+  assert.throws(() => tasks.update('dev', toDev, { action: 'accept' }), /invalid_transition/);
+
+  admin('agent', 'revoke', 'me');
+  assert.deepEqual([toOps, fromDev].map(status), ['failed', 'pending']);
+});
+
+test('the command waits while the hub is writing', async () => {
+  admin('list');
+  const sql = openSqlite(path);
+  sql.run('BEGIN IMMEDIATE');
+  const command = spawn(process.execPath, [ADMIN, 'connector', 'add', 'laptop'], { env: { ...process.env, RAMAL_DB: path } });
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(command.exitCode, null, 'still waiting');
+  sql.run('COMMIT');
+  assert.equal((await once(command, 'exit'))[0], 0);
 });

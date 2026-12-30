@@ -45,11 +45,14 @@ async function call(path: string, body: unknown, token = tokens.laptop, init: Re
   return { status: response.status, body: (await response.json()) as any };
 }
 
-const poll = (busy: string[] = [], token = tokens.laptop) => call('/connector/poll', { contract: 1, busy }, token);
+const HOME = 'a'.repeat(32);
+const WORK = 'b'.repeat(32);
+const poll = (busy: string[] = [], token = tokens.laptop, instance = HOME, room = 20) =>
+  call('/connector/poll', { contract: 1, instance, busy, room }, token);
 const answer = (request_id: string, rest: object, token = tokens.laptop) =>
   call('/connector/answer', { contract: 1, request_id, ...rest }, token);
-const move = (task_id: string, action: string, text?: string, token = tokens.laptop) =>
-  call('/connector/task', { contract: 1, task_id, action, text }, token);
+const move = (task_id: string, action: string, text?: string, token = tokens.laptop, instance = HOME) =>
+  call('/connector/task', { contract: 1, instance, task_id, action, text }, token);
 const wait = (token = tokens.me) => call('/wait', { contract: 1 }, token);
 const send = (text = 'Fix it') => hub.tasks.send('claude-code', { to: 'dev', text }).task;
 
@@ -132,7 +135,7 @@ test('a connector that hangs up counts as away at once', async () => {
   await hub.close();
   start({ pollMs: 5_000 });
   const line = new AbortController();
-  const open = call('/connector/poll', { contract: 1, busy: [] }, tokens.laptop, { signal: line.signal });
+  const open = call('/connector/poll', { contract: 1, instance: HOME, busy: [], room: 20 }, tokens.laptop, { signal: line.signal });
   await new Promise((resolve) => setTimeout(resolve, 20));
   line.abort();
   await open;
@@ -306,4 +309,71 @@ test('an unexpected failure is logged without its details', async () => {
   assert.match(printed, /TypeError/);
   assert.doesNotMatch(printed + JSON.stringify(body), /secret/);
   mock.restoreAll();
+});
+
+test('one token serves one computer, and another one never gets a task that already started', async () => {
+  const task = send();
+  await poll();
+  await move(task.id, 'accept');
+  const refused = await poll([], tokens.laptop, WORK);
+  assert.deepEqual([refused.status, refused.body.error.code], [409, 'already_connected']);
+
+  hub.close();
+  start({ onlineMs: 0 });
+  const started = send('started');
+  await poll();
+  await move(started.id, 'accept');
+  const waiting = send('waiting');
+  const moved = await poll([], tokens.laptop, WORK);
+  assert.deepEqual(moved.body.tasks.map((job: { task_id: string }) => job.task_id), [waiting.id]);
+  assert.equal((await move(started.id, 'done', 'x', tokens.laptop, WORK)).body.error.code, 'invalid_transition');
+  assert.equal((await poll()).body.tasks[0].task_id, started.id, 'the first computer still gets it');
+});
+
+test('a connector says how many tasks it still takes', async () => {
+  for (const text of ['one', 'two', 'three']) send(text);
+  assert.equal((await poll([], tokens.laptop, HOME, 2)).body.tasks.length, 2);
+  assert.equal((await poll([], tokens.laptop, HOME, 0)).body.tasks.length, 0);
+});
+
+test('revoking a token also ends the calls that are already open', async () => {
+  await hub.close();
+  start({ pollMs: 5_000 });
+  const open = [poll(), wait()];
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  hub.connectors.revoke('laptop');
+  hub.agents.revoke('claude-code');
+  hub.tasks.send('dev', { to: 'claude-code', text: 'secret' });
+  for (const { status, body } of await Promise.all(open)) {
+    assert.equal(status, 401);
+    assert.doesNotMatch(JSON.stringify(body), /secret/);
+  }
+});
+
+test('news is kept when whoever waited for it hung up', async () => {
+  await hub.close();
+  start({ pollMs: 5_000 });
+  const line = new AbortController();
+  const open = call('/wait', { contract: 1 }, tokens.me, { signal: line.signal });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  line.abort();
+  hub.tasks.send('dev', { to: 'claude-code', text: 'Look' });
+  await open;
+  assert.equal((await wait()).body.to_do, 1);
+});
+
+test('a result nobody read stays in the inbox after a day', async () => {
+  await hub.close();
+  let now = Date.now();
+  hub = createHub({ sql: openSqlite(':memory:'), now: () => now });
+  hub.agents.add({ id: 'claude-code', description: 'Me', capabilities: [] });
+  hub.agents.add({ id: 'dev', description: 'Dev', capabilities: ['receive_tasks'] });
+  hub.agents.allow('claude-code', 'dev');
+  const task = send();
+  hub.tasks.update('dev', task.id, { action: 'accept' });
+  hub.tasks.update('dev', task.id, { action: 'done', text: 'ok' });
+  now += 25 * 60 * 60 * 1000;
+  assert.deepEqual(hub.tasks.takeNews('claude-code'), { to_do: 0, results: 1 });
+  assert.equal(hub.tasks.inbox('claude-code', 20).results.length, 1);
+  assert.equal(hub.tasks.inbox('claude-code', 20).results.length, 0, 'read, and older than a day');
 });

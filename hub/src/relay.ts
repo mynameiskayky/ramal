@@ -25,10 +25,22 @@ export class Relay {
   readonly #waiting = new Map<string, Waiting>();
   readonly #openPolls = new Map<string, number>();
   readonly #lastSeen = new Map<string, { at: number; hungUp: boolean }>();
+  readonly #computer = new Map<string, string>();
 
   constructor(bell: Bell, timing: RelayTiming) {
     this.#bell = bell;
     this.#timing = timing;
+  }
+
+  /** One token on two computers would split sessions and tasks between them at random. */
+  requireOneComputer(connector: string, instance: string): void {
+    if (this.#isOnline(connector) && this.#computer.get(connector) !== instance) {
+      throw new HubError(
+        'already_connected',
+        'another computer is connected with this token. Create a connector for each computer.',
+      );
+    }
+    this.#computer.set(connector, instance);
   }
 
   /** Runs one poll and keeps the connector marked as connected while it lasts. */
@@ -91,11 +103,16 @@ export class Relay {
     }
   }
 
+  #isOnline(connector: string): boolean {
+    if (this.#openPolls.get(connector)) return true;
+    const seen = this.#lastSeen.get(connector);
+    return seen !== undefined && !seen.hungUp && performance.now() - seen.at < this.#timing.onlineMs;
+  }
+
   #requireOnline(connector: string, agent: string): void {
-    if (this.#openPolls.get(connector)) return;
+    if (this.#isOnline(connector)) return;
     const seen = this.#lastSeen.get(connector);
     const ago = seen ? performance.now() - seen.at : Infinity;
-    if (!seen?.hungUp && ago < this.#timing.onlineMs) return;
     const minutes = Math.floor(ago / 60_000);
     const when = !seen
       ? 'has not connected since this hub started'

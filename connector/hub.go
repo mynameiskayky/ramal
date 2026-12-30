@@ -30,7 +30,9 @@ type helloReply struct {
 
 type pollCall struct {
 	Contract int      `json:"contract"`
+	Instance string   `json:"instance"`
 	Busy     []string `json:"busy"`
+	Room     int      `json:"room"`
 }
 
 type pollReply struct {
@@ -77,6 +79,7 @@ type answerReply struct {
 
 type taskCall struct {
 	Contract int    `json:"contract"`
+	Instance string `json:"instance"`
 	TaskID   string `json:"task_id"`
 	Action   string `json:"action"`
 	Text     string `json:"text,omitempty"`
@@ -136,10 +139,16 @@ type hubClient struct {
 	base  string
 	token string
 	http  *http.Client
+	// computer is needed only to poll and to change tasks. See computerID.
+	computer string
 }
 
 func newHubClient(base, token string) *hubClient {
-	return &hubClient{strings.TrimSuffix(base, "/"), token, &http.Client{Timeout: 40 * time.Second, CheckRedirect: noRedirect}}
+	return &hubClient{
+		base:  strings.TrimSuffix(base, "/"),
+		token: token,
+		http:  &http.Client{Timeout: 40 * time.Second, CheckRedirect: noRedirect},
+	}
 }
 
 // noRedirect stops a redirect from carrying a secret somewhere else.
@@ -182,8 +191,8 @@ func (h *hubClient) hello(ctx context.Context) (reply helloReply, err error) {
 	return reply, err
 }
 
-func (h *hubClient) poll(ctx context.Context, busy []string) (reply pollReply, err error) {
-	err = h.call(ctx, "/connector/poll", pollCall{contract, busy}, &reply)
+func (h *hubClient) poll(ctx context.Context, busy []string, room int) (reply pollReply, err error) {
+	err = h.call(ctx, "/connector/poll", pollCall{contract, h.computer, busy, room}, &reply)
 	return reply, err
 }
 
@@ -194,7 +203,7 @@ func (h *hubClient) answer(ctx context.Context, call answerCall) (reply answerRe
 }
 
 func (h *hubClient) moveTask(ctx context.Context, id, action, text string) (reply taskReply, err error) {
-	err = h.call(ctx, "/connector/task", taskCall{contract, id, action, text}, &reply)
+	err = h.call(ctx, "/connector/task", taskCall{contract, h.computer, id, action, text}, &reply)
 	return reply, err
 }
 
